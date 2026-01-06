@@ -1,0 +1,2586 @@
+import os
+import ctypes
+from ctypes import *
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from datetime import datetime, timedelta
+import threading
+import time
+import io
+import json
+import sqlite3
+import numpy as np
+import security_utils
+import winsound # Added for sound alert
+
+# Sound File Path
+MATCH_SOUND_PATH = r"r:\C plus plus\General_NetSDK_Eng_Win64_IS_V3.060.0000001.0.R.250812\Demo\PythonFaceSearch\724429__riley_garinger__dsgnwhsh-doppler-flyby-08_zipping-scifi-bulletby-sweetener.wav"
+
+# Try to import OpenCV and face_recognition
+try:
+    import cv2
+    import face_recognition
+    from PIL import Image, ImageTk, ImageDraw
+    try:
+        from deepface import DeepFace
+        DEEPFACE_AVAILABLE = True
+    except ImportError:
+        DEEPFACE_AVAILABLE = False
+        print("DeepFace not found. Advanced models disabled.")
+    LOCAL_SEARCH_AVAILABLE = True
+except ImportError:
+    LOCAL_SEARCH_AVAILABLE = False
+    print("OpenCV, face_recognition, or Pillow not found. Local search disabled.")
+
+# --- SDK CONFIGURATION ---
+SDK_PATH = r"r:\C plus plus\General_NetSDK_Eng_Win64_IS_V3.060.0000001.0.R.250812\Bin"
+if hasattr(os, 'add_dll_directory'):
+    os.add_dll_directory(SDK_PATH)
+else:
+    os.environ['PATH'] = SDK_PATH + os.pathsep + os.environ['PATH']
+
+try:
+    netsdk = ctypes.WinDLL(os.path.join(SDK_PATH, "dhnetsdk.dll"))
+except Exception as e:
+    print(f"Error loading SDK: {e}")
+
+# --- SDK CONSTANTS & STRUCTURES ---
+LLONG = c_longlong
+BYTE = c_ubyte
+
+class NET_TIME(Structure):
+    _fields_ = [
+        ("dwYear", c_uint), ("dwMonth", c_uint), ("dwDay", c_uint),
+        ("dwHour", c_uint), ("dwMinute", c_uint), ("dwSecond", c_uint)
+    ]
+
+class NET_IN_LOGIN_WITH_HIGH_LEVEL_SECURITY(Structure):
+    _fields_ = [
+        ("dwSize", c_uint),
+        ("szIP", c_char * 64),
+        ("nPort", c_int),
+        ("szUserName", c_char * 64),
+        ("szPassword", c_char * 64),
+        ("emSpecCap", c_int),
+        ("pCapParam", c_void_p),
+    ]
+
+class NET_OUT_LOGIN_WITH_HIGH_LEVEL_SECURITY(Structure):
+    _fields_ = [
+        ("dwSize", c_uint),
+        ("stuDeviceInfo", BYTE * 1024),
+        ("nError", c_int),
+        ("byReserved", BYTE * 512)
+    ]
+
+class NET_FACERECOGNITION_FILTER_INFO(Structure):
+    _fields_ = [
+        ("dwSize", c_uint),
+        ("stStartTime", NET_TIME),
+        ("stEndTime", NET_TIME),
+        ("nChannelID", c_int),
+        ("byReserved", BYTE * 512)
+    ]
+
+class NET_FACERECOGNITION_MATCH_OPTIONS(Structure):
+    _fields_ = [
+        ("dwSize", c_uint),
+        ("nSimilarity", c_int),
+        ("byReserved", BYTE * 128)
+    ]
+
+class NET_IN_STARTFIND_FACERECONGNITION(Structure):
+    _fields_ = [
+        ("dwSize", c_uint),
+        ("nChannelID", c_int),
+        ("stFilterInfo", NET_FACERECOGNITION_FILTER_INFO),
+        ("stMatchOptions", NET_FACERECOGNITION_MATCH_OPTIONS),
+        ("pBuffer", c_void_p),
+        ("nBufferLen", c_uint),
+        ("byReserved", BYTE * 256)
+    ]
+
+class NET_OUT_STARTFIND_FACERECONGNITION(Structure):
+    _fields_ = [
+        ("dwSize", c_uint),
+        ("lFindHandle", LLONG),
+        ("nTotalCount", c_int),
+        ("nToken", c_int),
+        ("byReserved", BYTE * 256)
+    ]
+
+# --- DATABASE & UTILS ---
+import sqlite3
+import json
+import numpy as np
+import security_utils
+import report_generator
+
+# --- Global Constants ---
+# Database is located in the root project directory (2 levels up)
+DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../face_search.db"))
+print(f"Usando Base de Datos en: {DB_PATH}")
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    cursor.execute('''CREATE TABLE IF NOT EXISTS personas
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       nombre TEXT,
+                       fecha_alta TEXT,
+                       genero TEXT,
+                       edad INTEGER)''')
+    
+    cursor.execute('''CREATE TABLE IF NOT EXISTS imagenes_persona
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       persona_id INTEGER,
+                       imagen_original BLOB,
+                       imagen_rostro BLOB,
+                       rasgos_faciales TEXT,
+                       codificacion BLOB,
+                       FOREIGN KEY(persona_id) REFERENCES personas(id))''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS sesiones_busqueda
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       fecha_inicio TEXT,
+                       tipo TEXT,
+                       objetivo TEXT,
+                       configuracion TEXT)''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS coincidencias
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       sesion_id INTEGER,
+                       persona_id INTEGER,
+                       timestamp_video TEXT,
+                       similitud REAL,
+                       frame_captura BLOB,
+                       ruta_imagen_evidencia TEXT,
+                       hash_sha256 TEXT,
+                       FOREIGN KEY(sesion_id) REFERENCES sesiones_busqueda(id),
+                       FOREIGN KEY(persona_id) REFERENCES personas(id))''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS auditoria_logs
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       fecha TEXT,
+                       accion TEXT,
+                       detalles TEXT)''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS rostros_desconocidos
+                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       sesion_id INTEGER,
+                       timestamp_video TEXT,
+                       ruta_full_frame TEXT,
+                       ruta_face_crop TEXT,
+                       hash_full TEXT,
+                       hash_face TEXT,
+                       FOREIGN KEY(sesion_id) REFERENCES sesiones_busqueda(id))''')
+    
+    # --- MIGRATION LOGIC ---
+    # Check if new columns exist in 'coincidencias' and add them if not
+    cursor.execute("PRAGMA table_info(coincidencias)")
+    columns = [info[1] for info in cursor.fetchall()]
+    
+    if 'ruta_imagen_evidencia' not in columns:
+        print("Migrating DB: Adding 'ruta_imagen_evidencia' column...")
+        cursor.execute("ALTER TABLE coincidencias ADD COLUMN ruta_imagen_evidencia TEXT")
+        
+    if 'hash_sha256' not in columns:
+        print("Migrating DB: Adding 'hash_sha256' column...")
+        cursor.execute("ALTER TABLE coincidencias ADD COLUMN hash_sha256 TEXT")
+
+    if 'face_box' not in columns:
+        print("Migrating DB: Adding 'face_box' column...")
+        cursor.execute("ALTER TABLE coincidencias ADD COLUMN face_box TEXT")
+        
+    # Check if table rostros_desconocidos exists (it might not if DB is old but init_db ran partially)
+    # The CREATE TABLE IF NOT EXISTS above handles creation, but we don't need migration logic for it 
+    # as it's a brand new table, unless we change its schema later.
+    # -----------------------
+
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# --- GUI APPLICATION ---
+# --- GUI APPLICATION ---
+class FaceSearchApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Antigravity - Búsqueda Facial Pro (Tkinter)")
+        self.geometry("1000x750")
+        self.configure(bg="#2c3e50")
+        
+        self.login_id = 0
+        self.search_mode = tk.StringVar(value="remote")
+        self.stop_event = threading.Event()
+        self.roi = None # Region of Interest
+        self.roi = None # Region of Interest
+        self.create_menu()
+        self.create_widgets()
+        
+        self.init_sdk()
+
+    def init_sdk(self):
+        self._cb_disconnect = ctypes.WINFUNCTYPE(None, LLONG, c_char_p, c_int, c_void_p)(self.disconnect_cb)
+        netsdk.CLIENT_Init(self._cb_disconnect, None)
+
+    def disconnect_cb(self, lLoginID, pchDVRIP, nDVRPort, dwUser):
+        self.log(f"Disconnected from {pchDVRIP}")
+        self.set_status("Disconnected", "red")
+
+    def create_widgets(self):
+        style = ttk.Style()
+        style.theme_use('clam')
+        style.configure("TLabel", background="#2c3e50", foreground="white", font=("Arial", 10))
+        style.configure("TButton", font=("Arial", 10, "bold"))
+        style.configure("TFrame", background="#2c3e50")
+        style.configure("TLabelframe", background="#2c3e50", foreground="white")
+        style.configure("TLabelframe.Label", background="#2c3e50", foreground="white")
+        style.configure("TNotebook", background="#2c3e50", borderwidth=0)
+        style.configure("TNotebook.Tab", background="#34495e", foreground="white", padding=[10, 5], font=("Arial", 10, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", "#2980b9")], foreground=[("selected", "white")])
+
+        # --- Header ---
+        header_frame = tk.Frame(self, bg="#34495e", height=60)
+        header_frame.pack(fill="x")
+        tk.Label(header_frame, text="BÚSQUEDA FACIAL PRO", bg="#34495e", fg="white", font=("Arial", 18, "bold")).pack(pady=10)
+
+        # --- Notebook (Tabs) ---
+        self.notebook = ttk.Notebook(self)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=10)
+
+        self.tab_search = tk.Frame(self.notebook, bg="#2c3e50")
+        self.tab_db = tk.Frame(self.notebook, bg="#2c3e50")
+
+        self.notebook.add(self.tab_search, text="Búsqueda")
+        self.notebook.add(self.tab_db, text="Base de Datos")
+
+        self.setup_search_tab()
+        self.setup_db_tab()
+
+    def setup_search_tab(self):
+        main_frame = self.tab_search
+
+        # --- Mode Selection ---
+        self.mode_frame = tk.Frame(main_frame, bg="#2c3e50")
+        self.mode_frame.pack(fill="x", pady=5)
+        
+        ttk.Label(self.mode_frame, text="Modo de Búsqueda:", font=("Arial", 10, "bold")).pack(side="left", padx=5)
+        
+        self.rb_remote = tk.Radiobutton(self.mode_frame, text="Dispositivo Remoto (NetSDK)", variable=self.search_mode, 
+                                      value="remote", command=self.toggle_mode,
+                                      bg="#2c3e50", fg="white", selectcolor="#34495e", activebackground="#2c3e50", activeforeground="white")
+        self.rb_remote.pack(side="left", padx=10)
+        
+        self.rb_local = tk.Radiobutton(self.mode_frame, text="Archivo de Video Local", variable=self.search_mode, 
+                                     value="local", command=self.toggle_mode,
+                                     bg="#2c3e50", fg="white", selectcolor="#34495e", activebackground="#2c3e50", activeforeground="white")
+        self.rb_local.pack(side="left", padx=10)
+
+        if not LOCAL_SEARCH_AVAILABLE:
+            self.rb_local.config(state="disabled")
+            ttk.Label(self.mode_frame, text="(Requiere opencv-python & face_recognition)", foreground="orange").pack(side="left")
+
+        # --- Login Section ---
+        self.login_frame = ttk.LabelFrame(main_frame, text="Conexión al Dispositivo")
+        self.login_frame.pack(fill="x", pady=5)
+
+        grid_frame = tk.Frame(self.login_frame, bg="#2c3e50")
+        grid_frame.pack(fill="x", padx=10, pady=10)
+
+        ttk.Label(grid_frame, text="IP:").grid(row=0, column=0, padx=5, pady=5)
+        self.ip_entry = ttk.Entry(grid_frame)
+        self.ip_entry.insert(0, "192.168.1.108")
+        self.ip_entry.grid(row=0, column=1, padx=5, pady=5)
+
+        ttk.Label(grid_frame, text="Port:").grid(row=0, column=2, padx=5, pady=5)
+        self.port_entry = ttk.Entry(grid_frame, width=10)
+        self.port_entry.insert(0, "37777")
+        self.port_entry.grid(row=0, column=3, padx=5, pady=5)
+
+        ttk.Label(grid_frame, text="Usuario:").grid(row=0, column=4, padx=5, pady=5)
+        self.user_entry = ttk.Entry(grid_frame)
+        self.user_entry.insert(0, "admin")
+        self.user_entry.grid(row=0, column=5, padx=5, pady=5)
+
+        ttk.Label(grid_frame, text="Clave:").grid(row=0, column=6, padx=5, pady=5)
+        self.pass_entry = ttk.Entry(grid_frame, show="*")
+        self.pass_entry.grid(row=0, column=7, padx=5, pady=5)
+
+        self.login_btn = tk.Button(grid_frame, text="Conectar", command=self.toggle_login, bg="#27ae60", fg="white", font=("Arial", 10, "bold"))
+        self.login_btn.grid(row=0, column=8, padx=10, pady=5)
+
+        self.status_lbl = tk.Label(grid_frame, text="Desconectado", fg="red", bg="#2c3e50", font=("Arial", 10, "bold"))
+        self.status_lbl.grid(row=0, column=9, padx=10)
+
+        # --- Top Container for Search & Analysis ---
+        top_container = tk.Frame(main_frame, bg="#2c3e50")
+        top_container.pack(fill="x", pady=10)
+
+        # --- Search Section (Left) ---
+        search_frame = ttk.LabelFrame(top_container, text="Parámetros de Búsqueda")
+        search_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
+
+        # Container for split view (Params Left | Image Preview Right)
+        search_container = tk.Frame(search_frame, bg="#2c3e50")
+        search_container.pack(fill="x", padx=10, pady=10)
+
+        # Left Column: Parameters
+        s_grid = tk.Frame(search_container, bg="#2c3e50")
+        s_grid.pack(side="left", fill="both", expand=True)
+
+
+
+        # Image Selection
+        ttk.Label(s_grid, text="Imagen Rostro:").grid(row=0, column=0, sticky="w")
+        self.img_path_var = tk.StringVar()
+        self.ent_img_path = tk.Entry(s_grid, textvariable=self.img_path_var, width=40)
+        self.ent_img_path.grid(row=0, column=1, padx=5)
+        self.btn_browse_img = tk.Button(s_grid, text="Examinar...", command=self.browse_image)
+        self.btn_browse_img.grid(row=0, column=2, padx=5)
+
+        # Search Mode Selection
+        ttk.Label(s_grid, text="Modo Búsqueda:").grid(row=1, column=0, sticky="w")
+        self.search_type_var = tk.StringVar(value="reference")
+        mode_frame = tk.Frame(s_grid, bg="#2c3e50")
+        mode_frame.grid(row=1, column=1, sticky="w", columnspan=2)
+        tk.Radiobutton(mode_frame, text="Imagen Ref.", variable=self.search_type_var, value="reference", bg="#2c3e50", fg="white", selectcolor="#2c3e50", command=self.update_ui_for_search_type).pack(side="left")
+        tk.Radiobutton(mode_frame, text="Base de Datos (Watchlist)", variable=self.search_type_var, value="database", bg="#2c3e50", fg="white", selectcolor="#2c3e50", command=self.update_ui_for_search_type).pack(side="left")
+
+        # Video Selection (Local Mode)
+        self.lbl_video = ttk.Label(s_grid, text="Archivo Video:")
+        self.lbl_video.grid(row=2, column=0, sticky="w")
+        self.video_path_var = tk.StringVar()
+        self.ent_video = tk.Entry(s_grid, textvariable=self.video_path_var, width=40)
+        self.ent_video.grid(row=2, column=1, padx=5)
+        
+        # Video Buttons Frame
+        self.vid_btn_frame = tk.Frame(s_grid, bg="#2c3e50")
+        self.vid_btn_frame.grid(row=2, column=2, padx=5, sticky="w")
+        
+        self.btn_video = tk.Button(self.vid_btn_frame, text="Examinar...", command=self.browse_video)
+        self.btn_video.pack(side="left", padx=2)
+        
+        self.btn_roi = tk.Button(self.vid_btn_frame, text="Seleccionar Zona", command=self.select_roi, bg="#e67e22", fg="white")
+        self.btn_roi.pack(side="left", padx=2)
+        
+        self.lbl_roi_status = tk.Label(s_grid, text="Zona: Toda la pantalla", bg="#2c3e50", fg="#95a5a6", font=("Arial", 8))
+        self.lbl_roi_status.grid(row=3, column=1, sticky="w", padx=5) # Below video entry
+
+        # Video Time Range (Local Mode)
+        self.lbl_vid_range = ttk.Label(s_grid, text="Rango Video (MM:SS):")
+        self.lbl_vid_range.grid(row=4, column=0, sticky="w")
+        
+        range_frame = tk.Frame(s_grid, bg="#2c3e50")
+        range_frame.grid(row=4, column=1, sticky="w")
+        
+        self.ent_vid_start = ttk.Entry(range_frame, width=8)
+        self.ent_vid_start.insert(0, "00:00")
+        self.ent_vid_start.pack(side="left", padx=2)
+        
+        tk.Label(range_frame, text="-", bg="#2c3e50", fg="white").pack(side="left")
+        
+        self.ent_vid_end = ttk.Entry(range_frame, width=8)
+        self.ent_vid_end.pack(side="left", padx=2)
+
+        # AI Model Selection
+        ttk.Label(s_grid, text="Modelo IA:").grid(row=6, column=0, sticky="w", pady=5)
+        self.model_var = tk.StringVar(value="Default (dlib)")
+        models = ["Default (dlib)"]
+        if DEEPFACE_AVAILABLE:
+            models.extend(["VGG-Face", "Facenet", "Facenet512", "OpenFace", "DeepFace", "DeepID", "ArcFace", "Dlib", "SFace"])
+        
+        self.cb_model = ttk.Combobox(s_grid, textvariable=self.model_var, values=models, state="readonly", width=20)
+        self.cb_model.grid(row=6, column=1, sticky="w", padx=5)
+
+        # --- Reference Analysis Frame (Right) ---
+        self.ref_analysis_frame = ttk.LabelFrame(top_container, text="Análisis de Referencia")
+        self.ref_analysis_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
+        
+        # Container for images
+        self.ref_imgs_container = tk.Frame(self.ref_analysis_frame, bg="#2c3e50")
+        self.ref_imgs_container.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        # Labels for images (Original & Detected)
+        self.lbl_ref_original = ttk.Label(self.ref_imgs_container, text="Sin Imagen", background="#2c3e50", foreground="white")
+        self.lbl_ref_original.pack(side="left", padx=10, expand=True)
+        
+        self.lbl_ref_detected = ttk.Label(self.ref_imgs_container, text="Rostro No Detectado", background="#2c3e50", foreground="white")
+        self.lbl_ref_detected.pack(side="left", padx=10, expand=True)
+
+        # Time Range (Remote Mode)
+        self.lbl_start = ttk.Label(s_grid, text="Inicio (A-M-D H:M:S):")
+        self.lbl_start.grid(row=2, column=0, sticky="w", pady=5)
+        self.start_time_entry = ttk.Entry(s_grid)
+        self.start_time_entry.insert(0, "2024-01-01 00:00:00")
+        self.start_time_entry.grid(row=2, column=1, sticky="w", padx=5)
+
+        self.lbl_end = ttk.Label(s_grid, text="Fin (A-M-D H:M:S):")
+        self.lbl_end.grid(row=3, column=0, sticky="w", pady=5)
+        self.end_time_entry = ttk.Entry(s_grid)
+        self.end_time_entry.insert(0, "2024-01-02 23:59:59")
+        self.end_time_entry.grid(row=3, column=1, sticky="w", padx=5)
+
+        # Similarity
+        ttk.Label(s_grid, text="Similitud (%):").grid(row=5, column=0, sticky="w", pady=5)
+        self.sim_scale = tk.Scale(s_grid, from_=1, to=100, orient="horizontal", bg="#2c3e50", fg="white", highlightthickness=0)
+        self.sim_scale.set(80)
+        self.sim_scale.grid(row=5, column=1, sticky="ew", padx=5)
+
+        # Search Buttons Frame
+        btn_frame = tk.Frame(s_grid, bg="#2c3e50")
+        btn_frame.grid(row=8, column=0, columnspan=3, pady=15, sticky="ew")
+
+        # Start Button
+        self.search_btn = tk.Button(btn_frame, text="INICIAR BÚSQUEDA", command=self.start_search, 
+                                    bg="#2980b9", fg="white", font=("Arial", 12, "bold"), height=2)
+        self.search_btn.pack(side="left", fill="x", expand=True, padx=(0, 5))
+
+        # Stop Button (Square)
+        self.stop_btn = tk.Button(btn_frame, text="⏹", command=self.stop_search, 
+                                  bg="#c0392b", fg="white", font=("Arial", 12, "bold"), width=4, height=2, state="disabled")
+        self.stop_btn.pack(side="right")
+
+        # High Precision Checkbox
+        self.high_precision_var = tk.BooleanVar(value=False)
+        self.chk_precision = tk.Checkbutton(s_grid, text="Alta Precisión (Lento, para rostros pequeños)", 
+                                            variable=self.high_precision_var, bg="#2c3e50", fg="white", 
+                                            selectcolor="#2c3e50", activebackground="#2c3e50", activeforeground="white")
+        self.chk_precision.grid(row=7, column=0, columnspan=3, sticky="w", padx=5)
+        
+
+
+        # --- Video Preview & Progress ---
+        self.preview_frame = tk.Frame(main_frame, bg="black", height=300)
+        self.preview_frame.pack(fill="x", pady=5)
+        self.preview_frame.pack_forget() # Hidden by default
+
+        self.video_label = tk.Label(self.preview_frame, bg="black")
+        self.video_label.pack(expand=True)
+
+        self.progress = ttk.Progressbar(main_frame, orient="horizontal", length=100, mode="determinate")
+        self.progress.pack(fill="x", pady=5)
+        self.progress.pack_forget()
+
+        # --- Bottom Section: Logs & Match Preview (Split) ---
+        self.bottom_split = tk.PanedWindow(main_frame, orient="horizontal", bg="#2c3e50", sashwidth=5)
+        self.bottom_split.pack(fill="both", expand=True, pady=10)
+
+        # Left: Logs
+        self.log_frame = ttk.LabelFrame(self.bottom_split, text="Registros del Sistema")
+        self.bottom_split.add(self.log_frame)
+
+        self.log_text = tk.Text(self.log_frame, height=10, bg="#ecf0f1", fg="#2c3e50", font=("Consolas", 9))
+        self.log_text.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(self.log_frame, orient="vertical", command=self.log_text.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.log_text.config(yscrollcommand=scrollbar.set)
+
+        # Right: Last Match Preview
+        self.match_frame = ttk.LabelFrame(self.bottom_split, text="Última Coincidencia")
+        self.bottom_split.add(self.match_frame)
+
+        self.lbl_match_img = tk.Label(self.match_frame, text="Esperando coincidencias...", bg="#2c3e50", fg="#bdc3c7")
+        self.lbl_match_img.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        self.lbl_match_info = tk.Label(self.match_frame, text="", bg="#2c3e50", fg="#f1c40f", font=("Arial", 10, "bold"))
+        self.lbl_match_info.pack(fill="x", pady=2)
+
+        # Initialize UI state
+        self.toggle_mode()
+
+    def log(self, message):
+        self.log_text.insert(tk.END, f"[{datetime.now().strftime('%H:%M:%S')}] {message}\n")
+        self.log_text.see(tk.END)
+
+    def update_ui_for_search_type(self):
+        mode = self.search_type_var.get()
+        if mode == "database":
+            # Disable Image Selection
+            self.img_path_var.set("")
+            self.ent_img_path.config(state="disabled")
+            self.btn_browse_img.config(state="disabled")
+            
+            # Only clear if we are NOT coming from "Search Person Action" (which sets ref_encoding)
+            # But here we are just toggling UI. If user clicks "Database", we should clear.
+            # If user clicked "Search Person", we set ref_encoding externally.
+            # Let's assume if user manually clicks radio, they want to clear.
+            # But wait, "Search Person" sets mode to "reference" but loads from DB.
+            # Actually, "Search Person" sets search_type to "reference" (1:1) but with data from DB.
+            # The user request says: "when choosing search person from DB... image options should be blocked".
+            # So "Search Person" sets search_type="reference".
+            # We need a way to know if we are in "Manual Reference" or "DB Reference".
+            pass
+        else:
+            # Enable Image Selection
+            self.ent_img_path.config(state="normal")
+            self.btn_browse_img.config(state="normal")
+            self.lbl_ref_original.configure(text="Sin Imagen")
+            self.lbl_ref_detected.configure(text="Rostro No Detectado")
+
+    def toggle_mode(self):
+        mode = self.search_mode.get()
+        if mode == "remote":
+            # Show Login, Hide Video, Show Dates
+            self.login_frame.pack(fill="x", pady=5, after=self.mode_frame) # Try to keep order
+            self.lbl_video.grid_remove()
+            self.ent_video.grid_remove()
+            self.vid_btn_frame.grid_remove()
+            self.lbl_vid_range.grid_remove()
+            self.ent_vid_start.master.grid_remove() # Hide the range frame
+            
+            self.lbl_start.grid()
+            self.start_time_entry.grid()
+            self.lbl_end.grid()
+            self.end_time_entry.grid()
+            
+            self.preview_frame.pack_forget()
+            self.progress.pack_forget()
+        else:
+            # Hide Login, Show Video, Hide Dates
+            self.login_frame.pack_forget()
+            self.lbl_video.grid()
+            self.ent_video.grid()
+            self.vid_btn_frame.grid()
+            self.lbl_vid_range.grid()
+            self.ent_vid_start.master.grid()
+            
+            self.lbl_start.grid_remove()
+            self.start_time_entry.grid_remove()
+            self.lbl_end.grid_remove()
+            self.end_time_entry.grid_remove()
+            
+            self.preview_frame.pack(fill="x", pady=5, before=self.bottom_split)
+            self.progress.pack(fill="x", pady=5, before=self.bottom_split)
+
+
+
+    def browse_video(self):
+        filename = filedialog.askopenfilename(filetypes=[("Archivos de Video", "*.mp4 *.avi *.mkv *.dav *.mov")])
+        if filename:
+            self.video_path_var.set(filename)
+
+    def set_status(self, text, color):
+        self.status_lbl.config(text=text, fg=color)
+
+    def browse_image(self):
+        filename = filedialog.askopenfilename(filetypes=[("Archivos de Imagen", "*.jpg *.jpeg *.png *.bmp")])
+        if filename:
+            self.img_path_var.set(filename)
+            self.ref_encoding = None # Clear any pre-loaded encoding
+            self.ref_image_np = None # Clear any pre-loaded image
+            # Process and show preview with landmarks
+            self.process_reference_image(filename)
+
+    def process_reference_image(self, image_path):
+        try:
+            # Load image using OpenCV
+            img = cv2.imread(image_path)
+            if img is None: return
+            
+            rgb_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            pil_img = Image.fromarray(rgb_img)
+            
+            # 1. Show Original Thumbnail
+            thumb_size = (150, 150)
+            orig_thumb = pil_img.copy()
+            orig_thumb.thumbnail(thumb_size, Image.LANCZOS)
+            tk_orig = ImageTk.PhotoImage(orig_thumb)
+            self.lbl_ref_original.configure(image=tk_orig, text="")
+            self.lbl_ref_original.image = tk_orig # Keep reference
+            
+            # 2. Detect Face & Landmarks
+            face_locations = face_recognition.face_locations(rgb_img)
+            face_landmarks = face_recognition.face_landmarks(rgb_img)
+            
+            if face_locations:
+                # Use the first face
+                top, right, bottom, left = face_locations[0]
+                landmarks = face_landmarks[0]
+                
+                # Crop face
+                face_crop = pil_img.crop((left, top, right, bottom))
+                
+                # Create white background standard size
+                std_size = (150, 150)
+                bg_img = Image.new('RGB', std_size, (255, 255, 255))
+                
+                # Resize crop keeping aspect ratio
+                ratio = min(std_size[0] / face_crop.width, std_size[1] / face_crop.height)
+                new_size = (int(face_crop.width * ratio), int(face_crop.height * ratio))
+                face_resized = face_crop.resize(new_size, Image.LANCZOS)
+                
+                # Center paste
+                pos = ((std_size[0] - new_size[0]) // 2, (std_size[1] - new_size[1]) // 2)
+                bg_img.paste(face_resized, pos)
+                
+                # Draw Landmarks
+                draw = ImageDraw.Draw(bg_img)
+                for feature, points in landmarks.items():
+                    for (x, y) in points:
+                        # Adjust coordinates: relative to crop -> scaled -> centered
+                        x_adj = int((x - left) * ratio + pos[0])
+                        y_adj = int((y - top) * ratio + pos[1])
+                        # Draw red dot
+                        r = 2
+                        draw.ellipse((x_adj-r, y_adj-r, x_adj+r, y_adj+r), fill="red", outline="red")
+                
+                tk_face = ImageTk.PhotoImage(bg_img)
+                self.lbl_ref_detected.configure(image=tk_face, text="")
+                self.lbl_ref_detected.image = tk_face
+            else:
+                self.lbl_ref_detected.configure(image="", text="Rostro No Detectado")
+                
+        except Exception as e:
+            self.log(f"Error procesando imagen referencia: {e}")
+
+    def select_roi(self):
+        video_path = self.video_path_var.get()
+        if not os.path.exists(video_path):
+            messagebox.showerror("Error", "Seleccione un video válido primero.")
+            return
+
+        cap = cv2.VideoCapture(video_path)
+        ret, frame = cap.read()
+        cap.release()
+
+        if not ret:
+            messagebox.showerror("Error", "No se pudo leer el video.")
+            return
+
+        # Create ROI Window
+        self.roi_win = tk.Toplevel(self)
+        self.roi_win.title("Seleccionar Zona de Búsqueda")
+        self.roi_win.geometry("800x600")
+        
+        # Resize frame to fit window if needed (simple scaling)
+        h, w = frame.shape[:2]
+        scale = min(800/w, 600/h)
+        new_w, new_h = int(w * scale), int(h * scale)
+        self.roi_scale = scale
+        
+        resized_frame = cv2.resize(frame, (new_w, new_h))
+        self.roi_img_cv = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
+        self.roi_img_pil = Image.fromarray(self.roi_img_cv)
+        self.roi_img_tk = ImageTk.PhotoImage(self.roi_img_pil)
+        
+        self.roi_canvas = tk.Canvas(self.roi_win, width=new_w, height=new_h, cursor="cross")
+        self.roi_canvas.pack()
+        self.roi_canvas.create_image(0, 0, anchor="nw", image=self.roi_img_tk)
+        
+        # Instructions
+        tk.Label(self.roi_win, text="Arrastre el mouse para dibujar el recuadro. 'Confirmar' para guardar.", bg="#f1c40f").pack(fill="x")
+        
+        btn_frame = tk.Frame(self.roi_win)
+        btn_frame.pack(pady=5)
+        tk.Button(btn_frame, text="Confirmar", command=self.confirm_roi, bg="#27ae60", fg="white").pack(side="left", padx=5)
+        tk.Button(btn_frame, text="Limpiar / Toda la Pantalla", command=self.clear_roi, bg="#e74c3c", fg="white").pack(side="left", padx=5)
+
+        # Mouse Events
+        self.roi_canvas.bind("<Button-1>", self.start_rect)
+        self.roi_canvas.bind("<B1-Motion>", self.draw_rect)
+        self.roi_canvas.bind("<ButtonRelease-1>", self.end_rect)
+        
+        self.rect_start = None
+        self.rect_id = None
+        self.temp_roi = None
+
+    def start_rect(self, event):
+        self.rect_start = (event.x, event.y)
+        if self.rect_id:
+            self.roi_canvas.delete(self.rect_id)
+            self.rect_id = None
+
+    def draw_rect(self, event):
+        if self.rect_start:
+            x0, y0 = self.rect_start
+            x1, y1 = event.x, event.y
+            if self.rect_id:
+                self.roi_canvas.delete(self.rect_id)
+            self.rect_id = self.roi_canvas.create_rectangle(x0, y0, x1, y1, outline="red", width=2)
+
+    def end_rect(self, event):
+        if self.rect_start:
+            x0, y0 = self.rect_start
+            x1, y1 = event.x, event.y
+            # Normalize coords
+            x = min(x0, x1)
+            y = min(y0, y1)
+            w = abs(x1 - x0)
+            h = abs(y1 - y0)
+            
+            if w > 10 and h > 10:
+                # Scale back to original video size
+                orig_x = int(x / self.roi_scale)
+                orig_y = int(y / self.roi_scale)
+                orig_w = int(w / self.roi_scale)
+                orig_h = int(h / self.roi_scale)
+                self.temp_roi = (orig_x, orig_y, orig_w, orig_h)
+            else:
+                self.temp_roi = None
+
+    def confirm_roi(self):
+        if self.temp_roi:
+            self.roi = self.temp_roi
+            self.lbl_roi_status.config(text=f"Zona: Definida ({self.roi[2]}x{self.roi[3]})", fg="#27ae60")
+            self.roi_win.destroy()
+        else:
+            messagebox.showwarning("Aviso", "Por favor dibuje un recuadro válido.")
+
+    def clear_roi(self):
+        self.roi = None
+        self.lbl_roi_status.config(text="Zona: Toda la pantalla", fg="#95a5a6")
+        self.roi_win.destroy()
+
+    def toggle_login(self):
+        if self.login_id == 0:
+            # Login
+            ip = self.ip_entry.get()
+            port = int(self.port_entry.get())
+            user = self.user_entry.get()
+            pwd = self.pass_entry.get()
+
+            in_param = NET_IN_LOGIN_WITH_HIGH_LEVEL_SECURITY()
+            in_param.dwSize = sizeof(in_param)
+            in_param.szIP = ip.encode()
+            in_param.nPort = port
+            in_param.szUserName = user.encode()
+            in_param.szPassword = pwd.encode()
+
+            out_param = NET_OUT_LOGIN_WITH_HIGH_LEVEL_SECURITY()
+            out_param.dwSize = sizeof(out_param)
+
+            self.log(f"Connecting to {ip}...")
+            l_id = netsdk.CLIENT_LoginWithHighLevelSecurity(byref(in_param), byref(out_param))
+            
+            if l_id != 0:
+                self.login_id = l_id
+                self.set_status("Conectado", "#2ecc71")
+                self.login_btn.config(text="Desconectar", bg="#c0392b")
+                self.log("¡Login Exitoso!")
+            else:
+                err = netsdk.CLIENT_GetLastError()
+                self.log(f"Fallo Login. Código Error: {err}")
+                messagebox.showerror("Error Login", f"Fallo al conectar. Código error: {err}")
+        else:
+            # Logout
+            netsdk.CLIENT_Logout(self.login_id)
+            self.login_id = 0
+            self.set_status("Desconectado", "red")
+            self.login_btn.config(text="Conectar", bg="#27ae60")
+            self.log("Desconectado.")
+
+    def parse_time(self, time_str):
+        try:
+            dt = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+            return NET_TIME(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+        except ValueError:
+            return None
+
+    def stop_search(self):
+        if self.is_searching:
+            self.stop_event.set()
+            self.log("Deteniendo búsqueda...")
+            self.stop_btn.config(state="disabled")
+            # Force UI reset after a short delay to ensure buttons are re-enabled
+            # even if the thread takes a moment to finish the current frame
+            self.after(1000, self.reset_ui_after_search)
+
+    def start_search(self):
+        mode = self.search_mode.get()
+        img_path = self.img_path_var.get()
+        search_type = self.search_type_var.get()
+        
+        if search_type == "reference":
+            # If we have a pre-loaded encoding (from DB), we don't need the file
+            if self.ref_encoding is None and not os.path.exists(img_path):
+                messagebox.showerror("Error", "Archivo de imagen no encontrado.")
+                return
+
+        if mode == "remote":
+            if self.login_id == 0:
+                messagebox.showwarning("Advertencia", "Por favor inicie sesión primero.")
+                return
+
+            start_t = self.parse_time(self.start_time_entry.get())
+            end_t = self.parse_time(self.end_time_entry.get())
+            
+            if not start_t or not end_t:
+                messagebox.showerror("Error", "Formato de fecha inválido. Use AAAA-MM-DD HH:MM:SS")
+                return
+
+            # Run search in thread to not freeze GUI
+            self.stop_event.clear()
+            self.is_searching = True
+            self.search_btn.config(state="disabled")
+            self.stop_btn.config(state="normal")
+            threading.Thread(target=self._search_thread, args=(img_path, start_t, end_t)).start()
+        
+        elif mode == "local":
+            video_path = self.video_path_var.get()
+            if not os.path.exists(video_path):
+                messagebox.showerror("Error", "Archivo de video no encontrado.")
+                return
+            
+            self.stop_event.clear()
+            self.is_searching = True
+            self.search_btn.config(state="disabled")
+            self.stop_btn.config(state="normal")
+            threading.Thread(target=self._search_local_thread, args=(img_path, video_path, search_type)).start()
+
+    def parse_seconds(self, time_str):
+        if not time_str: return 0
+        try:
+            parts = list(map(int, time_str.strip().split(':')))
+            if len(parts) == 3: # HH:MM:SS
+                return parts[0]*3600 + parts[1]*60 + parts[2]
+            elif len(parts) == 2: # MM:SS
+                return parts[0]*60 + parts[1]
+            elif len(parts) == 1: # SS
+                return parts[0]
+            else:
+                return 0
+        except:
+            return 0
+
+    def _update_video_label(self, img):
+        self.video_label.config(image=img)
+        self.video_label.image = img
+
+
+
+    def update_match_preview(self, img_tk, timestamp):
+        self.lbl_match_img.configure(image=img_tk, text="")
+        self.lbl_match_img.image = img_tk # Keep ref
+        self.lbl_match_info.configure(text=f"Detectado en: {timestamp}")
+
+
+    def _search_thread(self, img_path, start_t, end_t):
+        self.log("Iniciando búsqueda...")
+        
+        with open(img_path, "rb") as f:
+            img_data = f.read()
+        
+        img_buffer = create_string_buffer(img_data, len(img_data))
+
+        in_param = NET_IN_STARTFIND_FACERECONGNITION()
+        in_param.dwSize = sizeof(in_param)
+        in_param.nChannelID = 0 # Default channel
+        in_param.pBuffer = cast(img_buffer, c_void_p)
+        in_param.nBufferLen = len(img_data)
+
+        in_param.stFilterInfo.dwSize = sizeof(NET_FACERECOGNITION_FILTER_INFO)
+        in_param.stFilterInfo.stStartTime = start_t
+        in_param.stFilterInfo.stEndTime = end_t
+        in_param.stFilterInfo.nChannelID = 0
+
+        in_param.stMatchOptions.dwSize = sizeof(NET_FACERECOGNITION_MATCH_OPTIONS)
+        in_param.stMatchOptions.nSimilarity = self.sim_scale.get()
+
+        out_param = NET_OUT_STARTFIND_FACERECONGNITION()
+        out_param.dwSize = sizeof(out_param)
+
+        ret = netsdk.CLIENT_StartFindFaceRecognition(self.login_id, byref(in_param), byref(out_param), 5000)
+        
+        if ret:
+            self.log(f"Búsqueda iniciada. Handle: {out_param.lFindHandle}")
+            self.log(f"Total Coincidencias Encontradas: {out_param.nTotalCount}")
+            
+            # Here we would implement the DoFind loop to get results
+            # For now, just stop
+            netsdk.CLIENT_StopFindFaceRecognition(out_param.lFindHandle)
+            self.log("Búsqueda finalizada.")
+        else:
+            self.log(f"Fallo al iniciar búsqueda. Error: {err}")
+        
+        self.is_searching = False
+        self.after(0, self.reset_ui_after_search)
+
+    def reset_ui_after_search(self):
+        self.search_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        
+        # Re-enable image inputs if we are in reference mode
+        if self.search_type_var.get() == "reference":
+            self.ent_img_path.config(state="normal")
+            self.btn_browse_img.config(state="normal")
+
+    def save_match(self, session_id, session_dir, frame, face_location, timestamp, similarity):
+        try:
+            top, right, bottom, left = face_location
+            ts_str = str(timedelta(seconds=int(timestamp)))
+            
+            # 1. Save Image to Disk
+            filename = f"evidencia_{int(timestamp*1000)}.jpg"
+            filepath = os.path.join(session_dir, filename)
+            cv2.imwrite(filepath, frame)
+            
+            # 2. Calculate Hash
+            file_hash = security_utils.calculate_file_hash(filepath)
+            
+            # 3. Save to DB
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # Thumbnail
+            _, buffer = cv2.imencode('.jpg', cv2.resize(frame, (320, 240)))
+            thumb_blob = buffer.tobytes()
+            
+            cursor.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, similitud, frame_captura, ruta_imagen_evidencia, hash_sha256) VALUES (?, ?, ?, ?, ?, ?)",
+                           (session_id, ts_str, float(similarity), thumb_blob, filepath, file_hash))
+            conn.commit()
+            conn.close()
+
+            # Update UI Preview (Thread-safe call)
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img_pil = Image.fromarray(frame_rgb)
+            img_pil.thumbnail((300, 200))
+            img_tk = ImageTk.PhotoImage(img_pil)
+            
+            self.after(0, lambda i=img_tk, t=ts_str: self.update_match_preview(i, t))
+            
+        except Exception as e:
+            print(f"Error saving match: {e}")
+
+    def _search_local_thread(self, img_path, video_path, search_mode):
+        self.log("Iniciando búsqueda en video local...")
+        
+        # 1. Load Reference / Database
+        ref_encoding = None
+        known_face_encodings = []
+        known_face_names = []
+        
+        if search_mode == "reference":
+            # Check if we already have a pre-loaded encoding (from DB search)
+            if self.ref_encoding is not None:
+                ref_encoding = self.ref_encoding
+                self.log("Usando referencia cargada desde Base de Datos.")
+            else:
+                try:
+                    ref_image = face_recognition.load_image_file(img_path)
+                    ref_encodings = face_recognition.face_encodings(ref_image)
+                    if not ref_encodings:
+                        self.log("ERROR: No se encontró rostro en la imagen de referencia.")
+                        return
+                    ref_encoding = ref_encodings[0]
+                except Exception as e:
+                    self.log(f"Error procesando imagen referencia: {e}")
+                    return
+        elif search_mode == "database":
+            self.log("Cargando Base de Datos de rostros...")
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("SELECT p.nombre, i.codificacion FROM personas p JOIN imagenes_persona i ON p.id = i.persona_id")
+                rows = cursor.fetchall()
+                for name, blob in rows:
+                    if blob:
+                        encoding = np.frombuffer(blob, dtype=np.float64)
+                        known_face_encodings.append(encoding)
+                        known_face_names.append(name)
+                conn.close()
+                self.log(f"Cargados {len(known_face_encodings)} rostros de la BD.")
+            except Exception as e:
+                self.log(f"Error cargando BD: {e}")
+                return
+
+        # 2. Create Session in DB and Directory
+        session_id = None
+        session_dir = None
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("INSERT INTO sesiones_busqueda (fecha_inicio, tipo, objetivo, configuracion) VALUES (?, ?, ?, ?)",
+                           (start_time, "VIDEO_LOCAL", video_path, "Default"))
+            session_id = cursor.lastrowid
+            conn.commit()
+            
+            # Create Directory
+            session_dir = security_utils.create_session_directory(session_id=session_id)
+            self.log(f"Directorio de resguardo creado: {session_dir}")
+            
+        except Exception as e:
+            self.log(f"Error creando sesión/directorio: {e}")
+        finally:
+            if conn: conn.close()
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            self.log("Error al abrir el video.")
+            self.search_btn.config(state="normal")
+            self.stop_btn.config(state="disabled")
+            return
+
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        frame_count = 0
+        matches_found = 0
+        
+        # Process frames
+        while self.is_searching:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            
+            frame_count += 1
+            
+            # Resize for speed
+            scale_factor = 0.5
+            small_frame = cv2.resize(frame, (0, 0), fx=scale_factor, fy=scale_factor)
+            rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+            
+            # Detect Faces
+            face_locations = face_recognition.face_locations(rgb_small_frame)
+            face_encodings = face_recognition.face_encodings(rgb_small_frame, face_locations)
+            
+            match_found_in_frame = False
+
+            for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
+                # Scale back up for display
+                disp_top = int(top / scale_factor)
+                disp_right = int(right / scale_factor)
+                disp_bottom = int(bottom / scale_factor)
+                disp_left = int(left / scale_factor)
+                
+                name = "Desconocido"
+                color = (0, 255, 255) # Yellow
+                match_found = False
+                similarity = 0.0
+
+                if search_mode == "reference" and ref_encoding is not None:
+                    # Compare with reference
+                    # Adjust tolerance mapping: 80% sim -> ~0.45 tolerance (Strict but working)
+                    # Formula: tolerance = 0.9 - (sim_scale / 100 * 0.6)
+                    # 100% -> 0.3 (Very Strict)
+                    # 80% -> 0.42 (Strict)
+                    # 50% -> 0.6 (Standard)
+                    # 0% -> 0.9 (Loose)
+                    tol = 0.9 - (self.sim_scale.get() / 100.0 * 0.6)
+                    
+                    # Calculate distance first for debugging
+                    dist = face_recognition.face_distance([ref_encoding], face_encoding)[0]
+                    # print(f"DEBUG: Dist: {dist:.4f} | Tol: {tol:.4f}") # Uncomment for verbose debug
+                    
+                    if dist <= tol:
+                        match_found = True
+                        name = "Coincidencia"
+                        similarity = 1.0 - dist
+
+                elif search_mode == "database" and known_face_encodings:
+                    # Compare with DB
+                    tol = 0.9 - (self.sim_scale.get() / 100.0 * 0.6)
+                    face_distances = face_recognition.face_distance(known_face_encodings, face_encoding)
+                    best_match_index = np.argmin(face_distances)
+                    dist = face_distances[best_match_index]
+                    
+                    if dist <= tol:
+                        name = known_face_names[best_match_index]
+                        match_found = True
+                        similarity = 1.0 - dist
+                
+                # Draw Box (ALWAYS)
+                if match_found:
+                    color = (0, 255, 0) # Green
+                    match_found_in_frame = True
+                
+                # Draw on frame BEFORE saving
+                cv2.rectangle(frame, (disp_left, disp_top), (disp_right, disp_bottom), color, 2)
+                cv2.putText(frame, name, (disp_left, disp_top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+
+                # Save Match (Now frame has the box)
+                if match_found and session_id:
+                    self.save_match(session_id, session_dir, frame, (disp_top, disp_right, disp_bottom, disp_left), 
+                                  frame_count/fps, similarity)
+            
+            # --- HANDLE UNRECOGNIZED FACES ---
+            if not match_found_in_frame and len(face_locations) > 0:
+                # If there are faces but NO match found, we save them as "Unknown"
+                if session_id and session_dir:
+                    try:
+                        timestamp = frame_count / fps if fps > 0 else 0
+                        ts_str = str(timedelta(seconds=int(timestamp)))
+                        
+                        # 1. Save Full Frame
+                        filename_full = f"unknown_full_{int(timestamp*1000)}.jpg"
+                        filepath_full = os.path.join(session_dir, "Desconocidos", "Full", filename_full)
+                        cv2.imwrite(filepath_full, frame)
+                        hash_full = security_utils.calculate_file_hash(filepath_full)
+                        
+                        # 2. Save Face Crops (for all faces in frame)
+                        for i, (top, right, bottom, left) in enumerate(face_locations):
+                            # Scale back up
+                            disp_top = int(top / scale_factor)
+                            disp_right = int(right / scale_factor)
+                            disp_bottom = int(bottom / scale_factor)
+                            disp_left = int(left / scale_factor)
+                            
+                            # Ensure bounds
+                            h, w = frame.shape[:2]
+                            disp_top = max(0, disp_top); disp_left = max(0, disp_left)
+                            disp_bottom = min(h, disp_bottom); disp_right = min(w, disp_right)
+                            
+                            face_crop = frame[disp_top:disp_bottom, disp_left:disp_right]
+                            if face_crop.size == 0: continue
+                            
+                            filename_crop = f"unknown_crop_{int(timestamp*1000)}_{i}.jpg"
+                            filepath_crop = os.path.join(session_dir, "Desconocidos", "Crops", filename_crop)
+                            cv2.imwrite(filepath_crop, face_crop)
+                            hash_crop = security_utils.calculate_file_hash(filepath_crop)
+                            
+                            # 3. Save to DB
+                            conn = sqlite3.connect(DB_PATH)
+                            cursor = conn.cursor()
+                            cursor.execute("INSERT INTO rostros_desconocidos (sesion_id, timestamp_video, ruta_full_frame, ruta_face_crop, hash_full, hash_face) VALUES (?, ?, ?, ?, ?, ?)",
+                                           (session_id, ts_str, filepath_full, filepath_crop, hash_full, hash_crop))
+                            conn.commit()
+                            conn.close()
+                            
+                    except Exception as e:
+                        print(f"Error saving unknown face: {e}")
+            # ---------------------------------
+
+            if match_found_in_frame:
+                matches_found += 1
+                timestamp = frame_count / fps if fps > 0 else 0
+                ts_str = str(timedelta(seconds=int(timestamp)))
+                self.log(f"COINCIDENCIA ENCONTRADA en {ts_str} (Frame {frame_count})")
+                
+                # Play sound
+                current_time = time.time()
+                if not hasattr(self, 'last_sound_time') or (current_time - self.last_sound_time > 2.0):
+                    try:
+                        winsound.PlaySound(MATCH_SOUND_PATH, winsound.SND_FILENAME | winsound.SND_ASYNC)
+                        self.last_sound_time = current_time
+                    except Exception as e:
+                        print(f"Error playing sound: {e}")
+
+            # Update Video Preview
+            try:
+                # Maintain aspect ratio
+                h, w = frame.shape[:2]
+                aspect_ratio = w / h
+                target_w, target_h = 320, 240
+                
+                if w > h:
+                    new_w = target_w
+                    new_h = int(target_w / aspect_ratio)
+                else:
+                    new_h = target_h
+                    new_w = int(target_h * aspect_ratio)
+                    
+                display_frame = cv2.resize(frame, (new_w, new_h))
+                img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
+                imgtk = ImageTk.PhotoImage(image=img)
+                self.after(0, lambda: self._update_video_label(imgtk))
+                self.video_img_ref = imgtk 
+            except Exception as e:
+                pass
+            
+            # Update Progress
+        
+        cap.release()
+        self.log(f"Búsqueda finalizada. Coincidencias encontradas: {matches_found}")
+        self.after(0, self.reset_ui_after_search)
+
+    def setup_db_tab(self):
+        # --- Database Tab Layout ---
+        # Sub-Notebook for People vs History
+        self.db_notebook = ttk.Notebook(self.tab_db)
+        self.db_notebook.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        self.tab_people = tk.Frame(self.db_notebook, bg="#2c3e50")
+        self.tab_history = tk.Frame(self.db_notebook, bg="#2c3e50")
+        self.tab_unknown = tk.Frame(self.db_notebook, bg="#2c3e50")
+        
+        self.db_notebook.add(self.tab_people, text="Personas")
+        self.db_notebook.add(self.tab_history, text="Historial de Búsquedas")
+        self.db_notebook.add(self.tab_unknown, text="Rostros Desconocidos")
+        
+        # --- People Tab ---
+        control_frame = tk.Frame(self.tab_people, bg="#2c3e50")
+        control_frame.pack(fill="x", padx=10, pady=10)
+
+        tk.Button(control_frame, text="Añadir Persona", command=self.open_add_person_modal, bg="#27ae60", fg="white").pack(side="left", padx=5)
+        tk.Button(control_frame, text="Configuración", command=self.open_config_modal, bg="#8e44ad", fg="white").pack(side="left", padx=5)
+        tk.Button(control_frame, text="Refrescar Lista", command=self.refresh_person_list, bg="#2980b9", fg="white").pack(side="left", padx=5)
+
+        # Treeview for People
+        # Configure Treeview Style for larger rows (to fit images)
+        style = ttk.Style()
+        style.configure("Treeview", rowheight=60)
+        
+        # Treeview for People
+        columns = ("ID", "Nombre", "Género", "Edad", "Fecha Alta")
+        self.tree = ttk.Treeview(self.tab_people, columns=columns, show="tree headings")
+        
+        # Configure #0 column for Image
+        self.tree.heading("#0", text="Foto")
+        self.tree.column("#0", width=80, anchor="center")
+        
+        for col in columns:
+            self.tree.heading(col, text=col)
+            if col == "Nombre":
+                self.tree.column(col, width=200)
+            elif col == "Fecha Alta":
+                self.tree.column(col, width=150)
+            else:
+                self.tree.column(col, width=80)
+        
+        # Bindings for CRUD
+        self.tree.bind("<Button-3>", self.show_person_context_menu)
+        self.tree.bind("<Double-1>", self.on_person_double_click)
+        
+        # Context Menu
+        self.person_context_menu = tk.Menu(self, tearoff=0)
+        self.person_context_menu.add_command(label="Buscar a esta Persona", command=self.search_person_action)
+        self.person_context_menu.add_command(label="Editar Persona", command=self.edit_person_action)
+        self.person_context_menu.add_separator()
+        self.person_context_menu.add_command(label="Eliminar Persona", command=self.delete_person_action)
+        
+        self.tree.pack(fill="both", expand=True, padx=10, pady=10)
+        
+        # Scrollbar
+        scrollbar = ttk.Scrollbar(self.tab_people, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+
+        self.refresh_person_list()
+        
+        # --- History Tab ---
+        hist_control = tk.Frame(self.tab_history, bg="#2c3e50")
+        hist_control.pack(fill="x", padx=10, pady=10)
+        
+        tk.Button(hist_control, text="Refrescar Historial", command=self.refresh_history, bg="#2980b9", fg="white").pack(side="left", padx=5)
+        tk.Button(hist_control, text="Generar Reporte PDF", command=self.generate_pdf_report, bg="#e74c3c", fg="white").pack(side="left", padx=5)
+        
+        # Split View: Sessions (Left) | Matches (Right)
+        hist_split = tk.PanedWindow(self.tab_history, orient="horizontal", bg="#2c3e50", sashwidth=5)
+        hist_split.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        # Sessions List
+        self.tree_sessions = ttk.Treeview(hist_split, columns=("ID", "Fecha", "Objetivo"), show="headings")
+        self.tree_sessions.heading("ID", text="ID")
+        self.tree_sessions.column("ID", width=50)
+        self.tree_sessions.heading("Fecha", text="Fecha")
+        self.tree_sessions.column("Fecha", width=150)
+        self.tree_sessions.heading("Objetivo", text="Objetivo")
+        self.tree_sessions.bind("<<TreeviewSelect>>", self.on_session_select)
+        
+        hist_split.add(self.tree_sessions)
+        
+        # Matches List
+        self.tree_matches = ttk.Treeview(hist_split, columns=("Time", "Similitud", "Archivo", "Ubicación", "Integridad"), show="headings")
+        self.tree_matches.heading("Time", text="Tiempo")
+        self.tree_matches.heading("Similitud", text="Similitud")
+        self.tree_matches.heading("Archivo", text="Archivo")
+        self.tree_matches.heading("Ubicación", text="Ubicación")
+        self.tree_matches.heading("Integridad", text="Integridad")
+        
+        self.tree_matches.column("Time", width=80)
+        self.tree_matches.column("Similitud", width=80)
+        self.tree_matches.column("Archivo", width=200)
+        self.tree_matches.column("Ubicación", width=150)
+        self.tree_matches.column("Integridad", width=100)
+        
+        hist_split.add(self.tree_matches)
+        
+        self.refresh_history()
+        
+        # --- Unknown Faces Tab ---
+        unk_control = tk.Frame(self.tab_unknown, bg="#2c3e50")
+        unk_control.pack(fill="x", padx=10, pady=10)
+        
+        tk.Button(unk_control, text="Refrescar Lista", command=self.refresh_unknown_history, bg="#2980b9", fg="white").pack(side="left", padx=5)
+        
+        # Split View: Sessions (Left) | Faces (Right)
+        unk_split = tk.PanedWindow(self.tab_unknown, orient="horizontal", bg="#2c3e50", sashwidth=5)
+        unk_split.pack(fill="both", expand=True, padx=5, pady=5)
+        
+        # Sessions List (Unknown)
+        self.tree_unk_sessions = ttk.Treeview(unk_split, columns=("ID", "Fecha", "Objetivo"), show="headings")
+        self.tree_unk_sessions.heading("ID", text="ID")
+        self.tree_unk_sessions.column("ID", width=50)
+        self.tree_unk_sessions.heading("Fecha", text="Fecha")
+        self.tree_unk_sessions.column("Fecha", width=150)
+        self.tree_unk_sessions.heading("Objetivo", text="Objetivo")
+        self.tree_unk_sessions.bind("<<TreeviewSelect>>", self.on_unknown_session_select)
+        
+        unk_split.add(self.tree_unk_sessions)
+        
+        # Faces List
+        self.tree_unk_faces = ttk.Treeview(unk_split, columns=("Time", "Integridad"), show="headings")
+        self.tree_unk_faces.heading("Time", text="Tiempo")
+        self.tree_unk_faces.heading("Integridad", text="Integridad")
+        self.tree_unk_faces.bind("<<TreeviewSelect>>", self.on_unknown_face_select)
+        
+        unk_split.add(self.tree_unk_faces)
+        
+        self.refresh_unknown_history()
+        
+        # --- Context Menu for Adding Person ---
+        self.context_menu = tk.Menu(self, tearoff=0)
+        self.context_menu.add_command(label="Añadir a Base de Datos", command=self.add_from_history_action)
+        
+        # Bind Right Click
+        self.tree_matches.bind("<Button-3>", self.show_context_menu)
+        self.tree_unk_faces.bind("<Button-3>", self.show_context_menu)
+
+    def show_context_menu(self, event):
+        # Identify which tree triggered
+        widget = event.widget
+        item = widget.identify_row(event.y)
+        if item:
+            widget.selection_set(item)
+            self.context_menu.post(event.x_root, event.y_root)
+            self.last_clicked_tree = widget
+
+    def add_from_history_action(self):
+        try:
+            tree = self.last_clicked_tree
+            selected = tree.selection()
+            if not selected: return
+            
+            item_id = selected[0]
+            
+            # Determine if it's a match or unknown face to get the path
+            image_path = None
+            
+            if tree == self.tree_matches:
+                # For matches, we need to query the DB using timestamp or just store path in tree values?
+                # In on_session_select we insert values=(ts, sim, integrity)
+                # We don't have the path directly in values. We need to query or store it hidden.
+                # Let's query DB again using the selected item index? No, item_id is row id?
+                # Treeview items are just ids.
+                # Let's re-query based on the selected session and timestamp?
+                # Better: In on_session_select, we can use the DB ID as the item_id (iid)
+                pass # Logic handled below
+                
+            elif tree == self.tree_unk_faces:
+                # For unknown faces, we used iid=rid (DB ID)
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("SELECT ruta_face_crop FROM rostros_desconocidos WHERE id=?", (item_id,))
+                result = cursor.fetchone()
+                conn.close()
+                if result:
+                    image_path = result[0]
+
+            # For matches, we need to fix on_session_select to use DB ID as iid
+            if tree == self.tree_matches:
+                # item_id is DB ID (iid)
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("SELECT ruta_imagen_evidencia FROM coincidencias WHERE id=?", (item_id,))
+                result = cursor.fetchone()
+                conn.close()
+                if result:
+                    image_path = result[0]
+
+            if image_path and os.path.exists(image_path):
+                AddPersonModal(self, image_path=image_path)
+            else:
+                # Fallback or error
+                if tree == self.tree_matches:
+                     messagebox.showinfo("Info", "Para coincidencias, por favor selecciona desde 'Rostros Desconocidos' si quieres añadir una nueva persona, o asegúrate de que la lógica de ID esté implementada.")
+                else:
+                    messagebox.showerror("Error", "No se encontró la imagen original.")
+
+        except Exception as e:
+            print(f"Error in context menu: {e}")
+
+    def refresh_person_list(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        
+        # Dictionary to keep references to images (prevent garbage collection)
+        self.person_images = {}
+        
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        # Fetch image blob as well
+        cursor.execute("""
+            SELECT p.id, p.nombre, p.genero, p.edad, p.fecha_alta, i.imagen_original 
+            FROM personas p 
+            LEFT JOIN imagenes_persona i ON p.id = i.persona_id 
+            GROUP BY p.id
+        """)
+        
+        for row in cursor.fetchall():
+            pid, nombre, genero, edad, fecha, img_blob = row
+            
+            tk_img = None
+            if img_blob:
+                try:
+                    image = Image.open(io.BytesIO(img_blob))
+                    image.thumbnail((50, 50))
+                    tk_img = ImageTk.PhotoImage(image)
+                    self.person_images[pid] = tk_img # Keep reference
+                except Exception as e:
+                    print(f"Error loading thumbnail for {nombre}: {e}")
+            
+            # Insert with image in #0 column
+            self.tree.insert("", "end", iid=pid, text="", image=tk_img if tk_img else "", values=(pid, nombre, genero, edad, fecha))
+            
+        conn.close()
+
+    def show_person_context_menu(self, event):
+        item = self.tree.identify_row(event.y)
+        if item:
+            self.tree.selection_set(item)
+            self.person_context_menu.post(event.x_root, event.y_root)
+
+    def delete_person_action(self):
+        selected = self.tree.selection()
+        if not selected: return
+        
+        person_id = selected[0]
+        # Get name for confirmation
+        item = self.tree.item(person_id)
+        name = item['values'][1]
+        
+        if messagebox.askyesno("Confirmar", f"¿Estás seguro de eliminar a '{name}'?\nEsta acción no se puede deshacer."):
+            try:
+                conn = sqlite3.connect(DB_PATH)
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM imagenes_persona WHERE persona_id=?", (person_id,))
+                cursor.execute("DELETE FROM personas WHERE id=?", (person_id,))
+                conn.commit()
+                conn.close()
+                self.refresh_person_list()
+                messagebox.showinfo("Éxito", "Persona eliminada correctamente.")
+            except Exception as e:
+                messagebox.showerror("Error", f"No se pudo eliminar: {e}")
+
+    def on_person_double_click(self, event):
+        item = self.tree.identify_row(event.y)
+        if item:
+            PersonDetailModal(self, person_id=item)
+
+    def edit_person_action(self):
+        selected = self.tree.selection()
+        if not selected: return
+        
+        person_id = selected[0]
+        EditPersonModal(self, person_id)
+
+    def search_person_action(self):
+        selected = self.tree.selection()
+        if not selected: return
+        
+        person_id = selected[0]
+        
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            cursor.execute("SELECT imagen_original, codificacion, rasgos_faciales FROM imagenes_persona WHERE persona_id=? LIMIT 1", (person_id,))
+            result = cursor.fetchone()
+            conn.close()
+            
+            if result:
+                img_blob, encoding_blob, landmarks_json = result
+                
+                if img_blob and encoding_blob:
+                    # 1. Switch to Search Tab
+                    self.notebook.select(self.tab_search)
+                    
+                    # 2. Set Mode to Local Video (User Request)
+                    self.search_mode.set("local")
+                    self.toggle_mode()
+                    
+                    # 3. Set Mode to Reference
+                    self.search_type_var.set("reference")
+                    self.update_ui_for_search_type()
+                    
+                    # 4. Load Image for Display
+                    image = Image.open(io.BytesIO(img_blob))
+                    
+                    # Display Original
+                    img_preview = image.copy()
+                    img_preview.thumbnail((200, 200))
+                    self.tk_ref_image = ImageTk.PhotoImage(img_preview)
+                    self.lbl_ref_original.config(image=self.tk_ref_image, text="")
+                    
+                    # Store numpy image for DeepFace
+                    self.ref_image_np = np.array(image)
+                    
+                    # Display Landmarks
+                    if landmarks_json:
+                        try:
+                            landmarks = json.loads(landmarks_json)
+                            img_vis = image.copy()
+                            draw = ImageDraw.Draw(img_vis)
+                            
+                            for feature, points_list in landmarks.items():
+                                points = [tuple(map(int, p)) for p in points_list]
+                                draw.line(points, fill="cyan", width=3)
+                                for point in points:
+                                    draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
+                            
+                            img_vis.thumbnail((200, 200))
+                            self.tk_ref_detected = ImageTk.PhotoImage(img_vis)
+                            self.lbl_ref_detected.config(image=self.tk_ref_detected, text="")
+                        except Exception as e:
+                            print(f"Error drawing landmarks for search: {e}")
+                            self.lbl_ref_detected.config(text="Error visualización")
+                    else:
+                        self.lbl_ref_detected.config(text="Sin landmarks")
+
+                    # 4. Set Encoding for Search Logic
+                    # Convert bytes back to numpy array
+                    self.ref_encoding = np.frombuffer(encoding_blob, dtype=np.float64).copy()
+                    print(f"DEBUG: Encoding loaded from DB: {self.ref_encoding[:5]}...")
+                    
+                    # 5. Disable Image Inputs (User Request)
+                    self.img_path_var.set(f"Persona: {self.tree.item(person_id)['values'][1]}") # Show name
+                    self.ent_img_path.config(state="disabled")
+                    self.btn_browse_img.config(state="disabled")
+                    
+                    messagebox.showinfo("Listo", "Persona cargada para búsqueda. Inicia el video o cámara.")
+                else:
+                    messagebox.showwarning("Datos Incompletos", "Esta persona no tiene datos biométricos válidos.")
+            else:
+                messagebox.showerror("Error", "No se encontraron datos de la persona.")
+                
+        except Exception as e:
+            messagebox.showerror("Error", f"Error cargando persona para búsqueda: {e}")
+
+
+
+    def refresh_history(self):
+        for item in self.tree_sessions.get_children():
+            self.tree_sessions.delete(item)
+        
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, fecha_inicio, objetivo FROM sesiones_busqueda ORDER BY id DESC")
+        for row in cursor.fetchall():
+            self.tree_sessions.insert("", "end", values=row)
+        conn.close()
+        
+        # Clear matches
+        for item in self.tree_matches.get_children():
+            self.tree_matches.delete(item)
+
+    def refresh_unknown_history(self):
+        for item in self.tree_unk_sessions.get_children():
+            self.tree_unk_sessions.delete(item)
+        
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        # Get sessions that have unknown faces
+        cursor.execute("SELECT DISTINCT s.id, s.fecha_inicio, s.objetivo FROM sesiones_busqueda s JOIN rostros_desconocidos r ON s.id = r.sesion_id ORDER BY s.id DESC")
+        for row in cursor.fetchall():
+            self.tree_unk_sessions.insert("", "end", values=row)
+        conn.close()
+        
+        for item in self.tree_unk_faces.get_children():
+            self.tree_unk_faces.delete(item)
+
+    def on_session_select(self, event):
+        selected = self.tree_sessions.selection()
+        if not selected: return
+        
+        session_id = self.tree_sessions.item(selected[0])['values'][0]
+        
+        for item in self.tree_matches.get_children():
+            self.tree_matches.delete(item)
+            
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT timestamp_video, similitud, ruta_imagen_evidencia, hash_sha256, id, face_box FROM coincidencias WHERE sesion_id=?", (session_id,))
+        
+        for row in cursor.fetchall():
+            ts, sim, path, expected_hash, mid, face_box = row
+            
+            # Verify Integrity
+            integrity_msg = "N/A"
+            if path and expected_hash:
+                is_valid, msg = security_utils.verify_file_integrity(path, expected_hash)
+                integrity_msg = msg
+            
+            filename = os.path.basename(path) if path else "N/A"
+            box_str = face_box if face_box else "N/A"
+            
+            self.tree_matches.insert("", "end", values=(ts, f"{sim*100:.1f}%", filename, box_str, integrity_msg), iid=mid)
+            
+        conn.close()
+
+    def on_unknown_session_select(self, event):
+        selected = self.tree_unk_sessions.selection()
+        if not selected: return
+        
+        session_id = self.tree_unk_sessions.item(selected[0])['values'][0]
+        
+        for item in self.tree_unk_faces.get_children():
+            self.tree_unk_faces.delete(item)
+            
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, timestamp_video, ruta_full_frame, hash_full FROM rostros_desconocidos WHERE sesion_id=?", (session_id,))
+        
+        for row in cursor.fetchall():
+            rid, ts, path, expected_hash = row
+            
+            # Verify Integrity
+            integrity_msg = "N/A"
+            if path and expected_hash:
+                is_valid, msg = security_utils.verify_file_integrity(path, expected_hash)
+                integrity_msg = msg
+            
+            self.tree_unk_faces.insert("", "end", values=(ts, integrity_msg), iid=rid)
+            
+        conn.close()
+
+    def on_unknown_face_select(self, event):
+        selected = self.tree_unk_faces.selection()
+        if not selected: return
+        
+        face_id = selected[0]
+        
+        conn = sqlite3.connect(DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT ruta_full_frame, ruta_face_crop FROM rostros_desconocidos WHERE id=?", (face_id,))
+        result = cursor.fetchone()
+        conn.close()
+        
+        if result:
+            full_path, crop_path = result
+            
+            # Show popup with images
+            top = tk.Toplevel(self)
+            top.title("Detalle Rostro Desconocido")
+            top.geometry("800x600")
+            top.configure(bg="#2c3e50")
+            
+            # Load Images
+            try:
+                # Full Frame
+                img_full = Image.open(full_path)
+                img_full.thumbnail((500, 400))
+                tk_full = ImageTk.PhotoImage(img_full)
+                
+                lbl_full = tk.Label(top, image=tk_full, bg="#2c3e50")
+                lbl_full.image = tk_full
+                lbl_full.pack(side="left", padx=10, pady=10)
+                
+                # Crop
+                img_crop = Image.open(crop_path)
+                img_crop.thumbnail((200, 200))
+                tk_crop = ImageTk.PhotoImage(img_crop)
+                
+                lbl_crop = tk.Label(top, image=tk_crop, bg="#2c3e50")
+                lbl_crop.image = tk_crop
+                lbl_crop.pack(side="right", padx=10, pady=10)
+                
+                tk.Label(top, text="Full Frame (Contexto)", bg="#2c3e50", fg="white").place(x=10, y=10)
+                tk.Label(top, text="Rostro (Detalle)", bg="#2c3e50", fg="white").place(x=550, y=10)
+                
+            except Exception as e:
+                messagebox.showerror("Error", f"No se pudieron cargar las imágenes: {e}")
+
+    def generate_pdf_report(self):
+        selected = self.tree_sessions.selection()
+        if not selected:
+            messagebox.showwarning("Aviso", "Seleccione una sesión primero.")
+            return
+            
+        session_id = self.tree_sessions.item(selected[0])['values'][0]
+        
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            
+            # Get Session Data
+            cursor.execute("SELECT * FROM sesiones_busqueda WHERE id=?", (session_id,))
+            session_data = dict(cursor.fetchone())
+            
+            # Get Matches
+            cursor.execute("SELECT * FROM coincidencias WHERE sesion_id=?", (session_id,))
+            matches = []
+            for row in cursor.fetchall():
+                m = dict(row)
+                # Verify Integrity
+                if m['ruta_imagen_evidencia'] and m['hash_sha256']:
+                    is_valid, msg = security_utils.verify_file_integrity(m['ruta_imagen_evidencia'], m['hash_sha256'])
+                    m['hash_status'] = msg
+                else:
+                    m['hash_status'] = "Sin Hash"
+                
+                m['image_path'] = m['ruta_imagen_evidencia']
+                m['similarity'] = f"{m['similitud']*100:.1f}"
+                m['timestamp'] = m['timestamp_video']
+                matches.append(m)
+            
+            conn.close()
+            
+            # Generate PDF
+            # Save in the same session folder if possible, or Desktop
+            if matches and matches[0].get('ruta_imagen_evidencia'):
+                # Try to get session dir from first image
+                session_dir = os.path.dirname(matches[0]['ruta_imagen_evidencia'])
+                output_path = os.path.join(session_dir, f"Reporte_Sesion_{session_id}.pdf")
+            else:
+                output_path = f"Reporte_Sesion_{session_id}.pdf"
+            
+            report_generator.generate_session_report(session_data, matches, output_path)
+            
+            messagebox.showinfo("Éxito", f"Reporte generado en:\n{output_path}")
+            os.startfile(output_path) # Open file
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"Error generando reporte: {e}")
+
+    def open_add_person_modal(self):
+        AddPersonModal(self)
+
+    def open_config_modal(self):
+        ConfigurationModal(self)
+
+    def create_menu(self):
+        menubar = tk.Menu(self)
+        self.config(menu=menubar)
+
+        # Archivo Menu
+        file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Archivo", menu=file_menu)
+        file_menu.add_command(label="Configuración", command=self.open_config_modal)
+        file_menu.add_separator()
+        file_menu.add_command(label="Salir", command=self.on_closing)
+
+        # Ayuda Menu
+        help_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Ayuda", menu=help_menu)
+        help_menu.add_command(label="Ver Documentación (Walkthrough)", command=self.open_walkthrough)
+        help_menu.add_separator()
+        help_menu.add_command(label="Acerca de...", command=self.show_about)
+
+    def open_walkthrough(self):
+        try:
+            # Try to open the walkthrough markdown file
+            path = r"C:\Users\jap_a\.gemini\antigravity\brain\6481e67c-93d3-4f32-b7f2-6ab833aceaa2\walkthrough.md"
+            if os.path.exists(path):
+                os.startfile(path)
+            else:
+                messagebox.showinfo("Ayuda", "El archivo de documentación no se encuentra en la ruta esperada.")
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo abrir la ayuda: {e}")
+
+    def show_about(self):
+        about_text = """
+        Antigravity - Búsqueda Facial Pro
+        Versión 2.0 (Híbrida)
+        
+        Desarrollado con Python, Tkinter, OpenCV y NetSDK.
+        
+        Características:
+        - Búsqueda en Video Local y Remoto
+        - Resguardo Forense con Hashing SHA-256
+        - Generación de Reportes PDF
+        - Detección de Integridad de Evidencia
+        
+        © 2026 Antigravity AI
+        """
+        messagebox.showinfo("Acerca de", about_text)
+
+    def on_closing(self):
+        if self.login_id != 0:
+            netsdk.CLIENT_Logout(self.login_id)
+        netsdk.CLIENT_Cleanup()
+        self.destroy()
+
+class ConfigurationModal(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("Configuración")
+        self.geometry("300x350")
+        self.configure(bg="#2c3e50")
+        self.parent = parent
+        self.create_widgets()
+
+    def create_widgets(self):
+        tk.Label(self, text="Configuración de Búsqueda", bg="#2c3e50", fg="white", font=("Arial", 12, "bold")).pack(pady=10)
+
+        # Similitud
+        tk.Label(self, text="Similitud Mínima (%):", bg="#2c3e50", fg="white").pack(pady=5)
+        self.scale_sim = tk.Scale(self, from_=1, to=100, orient="horizontal", bg="#2c3e50", fg="white")
+        self.scale_sim.set(80) # Default
+        self.scale_sim.pack(fill="x", padx=20)
+
+        # Filtros
+        tk.Label(self, text="Filtros Globales:", bg="#2c3e50", fg="white", font=("Arial", 10, "bold")).pack(pady=10)
+        
+        # Genero
+        frame_gen = tk.Frame(self, bg="#2c3e50")
+        frame_gen.pack(pady=5)
+        tk.Label(frame_gen, text="Género:", bg="#2c3e50", fg="white").pack(side="left")
+        self.var_gender = tk.StringVar(value="Todos")
+        ttk.Combobox(frame_gen, textvariable=self.var_gender, values=["Todos", "Masculino", "Femenino"], state="readonly", width=10).pack(side="left", padx=5)
+
+        # Edad
+        frame_age = tk.Frame(self, bg="#2c3e50")
+        frame_age.pack(pady=5)
+        tk.Label(frame_age, text="Rango Edad:", bg="#2c3e50", fg="white").pack(side="left")
+        self.ent_min_age = tk.Entry(frame_age, width=5)
+        self.ent_min_age.insert(0, "0")
+        self.ent_min_age.pack(side="left", padx=2)
+        tk.Label(frame_age, text="-", bg="#2c3e50", fg="white").pack(side="left")
+        self.ent_max_age = tk.Entry(frame_age, width=5)
+        self.ent_max_age.insert(0, "100")
+        self.ent_max_age.pack(side="left", padx=2)
+
+        tk.Button(self, text="Guardar Configuración", command=self.save_config, bg="#2980b9", fg="white").pack(pady=20)
+
+    def save_config(self):
+        # Here we would save to a config file or apply to the main app
+        # For now, just close
+        messagebox.showinfo("Configuración", "Configuración guardada (Simulada).")
+        self.destroy()
+
+class AddPersonModal(tk.Toplevel):
+    def __init__(self, parent, image_path=None):
+        super().__init__(parent)
+        self.title("Añadir Persona")
+        self.geometry("500x600")
+        self.configure(bg="#2c3e50")
+        self.parent = parent
+        
+        self.img_path = image_path
+        self.face_encoding = None
+        self.face_landmarks = None
+        self.detected_age = 0
+        
+        self.create_widgets()
+        
+        if self.img_path:
+            # Auto-load if path provided
+            self.after(500, lambda: self.process_image(self.img_path))
+
+    def create_widgets(self):
+        # Form
+        form_frame = tk.Frame(self, bg="#2c3e50")
+        form_frame.pack(fill="x", padx=20, pady=20)
+
+        tk.Label(form_frame, text="Nombre:", bg="#2c3e50", fg="white").grid(row=0, column=0, sticky="w", pady=5)
+        self.ent_name = tk.Entry(form_frame, width=30)
+        self.ent_name.grid(row=0, column=1, pady=5)
+
+        tk.Label(form_frame, text="Género:", bg="#2c3e50", fg="white").grid(row=1, column=0, sticky="w", pady=5)
+        self.var_gender = tk.StringVar(value="Masculino")
+        ttk.Combobox(form_frame, textvariable=self.var_gender, values=["Masculino", "Femenino"], state="readonly").grid(row=1, column=1, pady=5)
+
+        tk.Label(form_frame, text="Edad:", bg="#2c3e50", fg="white").grid(row=2, column=0, sticky="w", pady=5)
+        self.var_age = tk.IntVar(value=25)
+        tk.Spinbox(form_frame, from_=1, to=120, textvariable=self.var_age, width=10).grid(row=2, column=1, pady=5, sticky="w")
+        self.lbl_age_hint = tk.Label(form_frame, text="(Auto)", bg="#2c3e50", fg="#f1c40f", font=("Arial", 8))
+        self.lbl_age_hint.grid(row=2, column=2, padx=5)
+
+        # Image Upload
+        tk.Button(self, text="Cargar Foto de Entrenamiento", command=self.load_image, bg="#3498db", fg="white").pack(pady=10)
+        
+        # Split View Container
+        self.preview_container = tk.Frame(self, bg="#2c3e50")
+        self.preview_container.pack(fill="both", expand=True, padx=10)
+        
+        # Left: Original
+        self.frame_orig = tk.Frame(self.preview_container, bg="#2c3e50")
+        self.frame_orig.pack(side="left", expand=True, fill="both", padx=5)
+        tk.Label(self.frame_orig, text="Original", bg="#2c3e50", fg="#bdc3c7").pack()
+        self.lbl_original = tk.Label(self.frame_orig, text="Sin Imagen", bg="#34495e", fg="white", width=20, height=10)
+        self.lbl_original.pack(fill="both", expand=True)
+
+        # Right: Landmarks
+        self.frame_land = tk.Frame(self.preview_container, bg="#2c3e50")
+        self.frame_land.pack(side="right", expand=True, fill="both", padx=5)
+        tk.Label(self.frame_land, text="Análisis Facial", bg="#2c3e50", fg="#bdc3c7").pack()
+        self.lbl_landmarks = tk.Label(self.frame_land, text="Esperando...", bg="#34495e", fg="white", width=20, height=10)
+        
+        # Save
+        tk.Button(self, text="GUARDAR PERSONA", command=self.save_person, bg="#27ae60", fg="white", font=("Arial", 12, "bold")).pack(pady=20)
+
+    def load_image(self):
+        filename = filedialog.askopenfilename(filetypes=[("Imágenes", "*.jpg *.jpeg *.png")])
+        if not filename: return
+
+        self.img_path = filename
+        
+        # Process in thread
+        threading.Thread(target=self.process_image, args=(filename,)).start()
+
+    def process_image(self, filename):
+        try:
+            # Load Full Image
+            img_pil_full = Image.open(filename)
+            
+            # 1. Display Original (Thumbnail)
+            img_preview = img_pil_full.copy()
+            img_preview.thumbnail((200, 200))
+            self.tk_orig = ImageTk.PhotoImage(img_preview)
+            self.lbl_original.config(image=self.tk_orig, text="")
+
+            # 2. Face Recognition (Encoding)
+            rgb_img = face_recognition.load_image_file(filename)
+            
+            locs = face_recognition.face_locations(rgb_img)
+            if not locs:
+                messagebox.showerror("Error", "No se detectó ningún rostro.")
+                return
+            
+            self.face_encoding = face_recognition.face_encodings(rgb_img, locs)[0]
+            self.face_landmarks = face_recognition.face_landmarks(rgb_img, locs)[0]
+            
+            # 3. Draw Landmarks on a Copy for Visualization
+            img_vis = Image.fromarray(rgb_img)
+            draw = ImageDraw.Draw(img_vis)
+            
+            for feature, points in self.face_landmarks.items():
+                draw.line(points, fill="cyan", width=3)
+                for point in points:
+                    draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
+
+            # 4. Crop the Face (with landmarks)
+            top, right, bottom, left = locs[0]
+            pad = 30
+            w, h = img_vis.size
+            top = max(0, top - pad)
+            bottom = min(h, bottom + pad)
+            left = max(0, left - pad)
+            right = min(w, right + pad)
+            
+            face_crop = img_vis.crop((left, top, right, bottom))
+            face_crop.thumbnail((200, 200))
+            
+            self.tk_landmarks = ImageTk.PhotoImage(face_crop)
+            self.lbl_landmarks.config(image=self.tk_landmarks, text="")
+            
+            # 5. DeepFace (Age)
+            if DEEPFACE_AVAILABLE:
+                try:
+                    objs = DeepFace.analyze(img_path=filename, actions=['age'], enforce_detection=False)
+                    if isinstance(objs, list):
+                        result = objs[0]
+                    else:
+                        result = objs
+                    
+                    self.detected_age = result['age']
+                    self.var_age.set(self.detected_age)
+                    self.lbl_age_hint.config(text=f"(Detectado: {self.detected_age})")
+                except Exception as e:
+                    print(f"DeepFace error: {e}")
+
+        except Exception as e:
+            messagebox.showerror("Error", f"Error procesando imagen: {e}")
+
+    def save_person(self):
+        name = self.ent_name.get()
+        if not name or not self.img_path or self.face_encoding is None:
+            messagebox.showwarning("Faltan Datos", "Asegúrese de ingresar nombre y cargar una foto válida con rostro.")
+            return
+
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # Insert Person
+            fecha = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cursor.execute("INSERT INTO personas (nombre, fecha_alta, genero, edad) VALUES (?, ?, ?, ?)",
+                           (name, fecha, self.var_gender.get(), self.var_age.get()))
+            person_id = cursor.lastrowid
+            
+            # Insert Image Data
+            with open(self.img_path, "rb") as f:
+                img_blob = f.read()
+            
+            # Encoding to bytes
+            encoding_blob = self.face_encoding.tobytes()
+            landmarks_json = json.dumps(self.face_landmarks)
+
+            cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?)",
+                           (person_id, img_blob, encoding_blob, landmarks_json))
+            
+            conn.commit()
+            messagebox.showinfo("Éxito", "Persona guardada correctamente.")
+            self.parent.refresh_person_list()
+            self.destroy()
+
+        except Exception as e:
+            messagebox.showerror("Error BD", f"Error guardando: {e}")
+        finally:
+            if conn: conn.close()
+
+class PersonDetailModal(tk.Toplevel):
+    def __init__(self, parent, person_id):
+        super().__init__(parent)
+        self.title("Detalles de Persona")
+        self.geometry("800x500") # Wider for split view
+        self.person_id = person_id
+        
+        self.create_widgets()
+        self.load_data()
+        
+    def create_widgets(self):
+        # Main container
+        main_frame = tk.Frame(self, bg="#ecf0f1")
+        main_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        
+        # Header Info
+        self.lbl_name = tk.Label(main_frame, text="Cargando...", font=("Segoe UI", 14, "bold"), bg="#ecf0f1", fg="#2c3e50")
+        self.lbl_name.pack(pady=5)
+        
+        # Split View Container
+        self.preview_container = tk.Frame(main_frame, bg="#ecf0f1")
+        self.preview_container.pack(fill="both", expand=True, padx=10)
+        
+        # Left: Original
+        self.frame_orig = tk.Frame(self.preview_container, bg="#ecf0f1")
+        self.frame_orig.pack(side="left", expand=True, fill="both", padx=5)
+        tk.Label(self.frame_orig, text="Original", bg="#ecf0f1", fg="#7f8c8d").pack()
+        
+        self.img_frame_orig = tk.Frame(self.frame_orig, bg="white", relief="sunken", bd=1)
+        self.img_frame_orig.pack(fill="both", expand=True, pady=5)
+        self.lbl_image = tk.Label(self.img_frame_orig, bg="white", text="No hay imagen")
+        self.lbl_image.pack(expand=True)
+
+        # Right: Landmarks
+        self.frame_land = tk.Frame(self.preview_container, bg="#ecf0f1")
+        self.frame_land.pack(side="right", expand=True, fill="both", padx=5)
+        tk.Label(self.frame_land, text="Análisis Facial", bg="#ecf0f1", fg="#7f8c8d").pack()
+        
+        self.img_frame_land = tk.Frame(self.frame_land, bg="white", relief="sunken", bd=1)
+        self.img_frame_land.pack(fill="both", expand=True, pady=5)
+        self.lbl_landmarks = tk.Label(self.img_frame_land, bg="white", text="Sin datos biométricos")
+        self.lbl_landmarks.pack(expand=True)
+        
+        # Controls
+        btn_frame = tk.Frame(main_frame, bg="#ecf0f1")
+        btn_frame.pack(fill="x", pady=5)
+        
+        tk.Button(btn_frame, text="Cerrar", command=self.destroy, bg="#95a5a6", fg="white").pack(side="right", padx=5)
+
+    def load_data(self):
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # Get Name
+            cursor.execute("SELECT nombre FROM personas WHERE id=?", (self.person_id,))
+            res = cursor.fetchone()
+            if res:
+                self.lbl_name.config(text=res[0])
+            
+            # Get Image and Landmarks
+            cursor.execute("SELECT imagen_original, rasgos_faciales FROM imagenes_persona WHERE persona_id=? LIMIT 1", (self.person_id,))
+            img_res = cursor.fetchone()
+            
+            if img_res and img_res[0]:
+                blob = img_res[0]
+                landmarks_json = img_res[1]
+                
+                image = Image.open(io.BytesIO(blob))
+                
+                # 1. Display Original
+                img_preview = image.copy()
+                img_preview.thumbnail((350, 350))
+                self.tk_img = ImageTk.PhotoImage(img_preview)
+                self.lbl_image.config(image=self.tk_img, text="")
+                
+                # 2. Display Landmarks
+                if landmarks_json:
+                    try:
+                        landmarks = json.loads(landmarks_json)
+                        img_vis = image.copy()
+                        draw = ImageDraw.Draw(img_vis)
+                        
+                        for feature, points_list in landmarks.items():
+                            # Convert to tuples of integers (JSON loads them as lists)
+                            points = [tuple(map(int, p)) for p in points_list]
+                            
+                            # Draw lines
+                            draw.line(points, fill="cyan", width=3)
+                            # Draw points
+                            for point in points:
+                                draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
+                        
+                        # Crop to face if possible? Or just show full image with landmarks?
+                        # Let's show full image with landmarks for context, resized
+                        img_vis.thumbnail((350, 350))
+                        self.tk_landmarks = ImageTk.PhotoImage(img_vis)
+                        self.lbl_landmarks.config(image=self.tk_landmarks, text="")
+                        
+                    except Exception as e:
+                        print(f"Error drawing landmarks: {e}")
+                        self.lbl_landmarks.config(text=f"Error: {e}")
+                else:
+                    self.lbl_landmarks.config(text="Sin datos biométricos guardados")
+            else:
+                self.lbl_image.config(text="Sin imagen guardada")
+                
+            conn.close()
+        except Exception as e:
+            messagebox.showerror("Error", f"Error cargando detalles: {e}")
+
+class EditPersonModal(tk.Toplevel):
+    def __init__(self, parent, person_id):
+        super().__init__(parent)
+        self.parent = parent
+        self.person_id = person_id
+        self.title("Editar Persona")
+        self.geometry("900x700")
+        self.configure(bg="#ecf0f1")
+        
+        self.img_path = None
+        self.face_encoding = None
+        self.face_landmarks = None
+        self.detected_age = 0
+        self.new_images = [] # List of (path, encoding, landmarks)
+        self.images_to_delete = [] # List of DB IDs
+        
+        self.create_widgets()
+        self.load_person_data()
+        
+    def create_widgets(self):
+        main_frame = tk.Frame(self, bg="#ecf0f1", padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True)
+        
+        # --- Left Panel: Basic Info ---
+        left_panel = tk.LabelFrame(main_frame, text="Información Básica", bg="#ecf0f1", padx=10, pady=10)
+        left_panel.pack(side="left", fill="y", padx=5)
+        
+        tk.Label(left_panel, text="Nombre:", bg="#ecf0f1").pack(anchor="w")
+        self.ent_name = tk.Entry(left_panel, width=30)
+        self.ent_name.pack(fill="x", pady=5)
+        
+        tk.Label(left_panel, text="Género:", bg="#ecf0f1").pack(anchor="w")
+        self.var_gender = tk.StringVar(value="Masculino")
+        tk.Radiobutton(left_panel, text="Masculino", variable=self.var_gender, value="Masculino", bg="#ecf0f1").pack(anchor="w")
+        tk.Radiobutton(left_panel, text="Femenino", variable=self.var_gender, value="Femenino", bg="#ecf0f1").pack(anchor="w")
+        
+        tk.Label(left_panel, text="Edad:", bg="#ecf0f1").pack(anchor="w")
+        self.var_age = tk.IntVar(value=30)
+        tk.Scale(left_panel, from_=1, to=100, orient="horizontal", variable=self.var_age, bg="#ecf0f1").pack(fill="x")
+        
+        tk.Button(left_panel, text="Guardar Cambios", command=self.save_changes, bg="#27ae60", fg="white", font=("Arial", 12, "bold")).pack(fill="x", pady=20)
+        
+        # --- Right Panel: Image Gallery ---
+        right_panel = tk.LabelFrame(main_frame, text="Galería de Imágenes", bg="#ecf0f1", padx=10, pady=10)
+        right_panel.pack(side="right", fill="both", expand=True, padx=5)
+        
+        # Toolbar
+        toolbar = tk.Frame(right_panel, bg="#ecf0f1")
+        toolbar.pack(fill="x", pady=5)
+        tk.Button(toolbar, text="Añadir Nueva Foto", command=self.add_new_photo, bg="#3498db", fg="white").pack(side="left", padx=5)
+        tk.Button(toolbar, text="Eliminar Foto Seleccionada", command=self.delete_selected_photo, bg="#e74c3c", fg="white").pack(side="left", padx=5)
+        
+        # Preview Panel (Packed at BOTTOM to ensure visibility)
+        self.preview_frame = tk.LabelFrame(right_panel, text="Detalle y Análisis Facial", bg="#ecf0f1", height=250)
+        self.preview_frame.pack(side="bottom", fill="x", padx=5, pady=5)
+        self.preview_frame.pack_propagate(False) # Force height
+        
+        self.lbl_preview = tk.Label(self.preview_frame, text="Selecciona una imagen para ver el análisis", bg="#bdc3c7")
+        self.lbl_preview.pack(expand=True, fill="both", padx=5, pady=5)
+
+        # Gallery List (Treeview) - Takes remaining space
+        self.tree_gallery = ttk.Treeview(right_panel, columns=("ID", "Tipo"), show="tree headings", height=10)
+        self.tree_gallery.heading("#0", text="Miniatura")
+        self.tree_gallery.column("#0", width=100, anchor="center")
+        self.tree_gallery.heading("ID", text="ID")
+        self.tree_gallery.column("ID", width=50)
+        self.tree_gallery.heading("Tipo", text="Estado")
+        self.tree_gallery.column("Tipo", width=100)
+        
+        style = ttk.Style()
+        style.configure("Treeview", rowheight=80)
+
+
+class PersonDetailModal(tk.Toplevel):
+    def __init__(self, parent, person_id):
+        super().__init__(parent)
+        self.title("Detalles de Persona")
+        self.geometry("800x500") # Wider for split view
+        self.person_id = person_id
+        
+        self.create_widgets()
+        self.load_data()
+        
+    def create_widgets(self):
+        # Main container
+        main_frame = tk.Frame(self, bg="#ecf0f1")
+        main_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        
+        # Header Info
+        self.lbl_name = tk.Label(main_frame, text="Cargando...", font=("Segoe UI", 14, "bold"), bg="#ecf0f1", fg="#2c3e50")
+        self.lbl_name.pack(pady=5)
+        
+        # Split View Container
+        self.preview_container = tk.Frame(main_frame, bg="#ecf0f1")
+        self.preview_container.pack(fill="both", expand=True, padx=10)
+        
+        # Left: Original
+        self.frame_orig = tk.Frame(self.preview_container, bg="#ecf0f1")
+        self.frame_orig.pack(side="left", expand=True, fill="both", padx=5)
+        tk.Label(self.frame_orig, text="Original", bg="#ecf0f1", fg="#7f8c8d").pack()
+        
+        self.img_frame_orig = tk.Frame(self.frame_orig, bg="white", relief="sunken", bd=1)
+        self.img_frame_orig.pack(fill="both", expand=True, pady=5)
+        self.lbl_image = tk.Label(self.img_frame_orig, bg="white", text="No hay imagen")
+        self.lbl_image.pack(expand=True)
+
+        # Right: Landmarks
+        self.frame_land = tk.Frame(self.preview_container, bg="#ecf0f1")
+        self.frame_land.pack(side="right", expand=True, fill="both", padx=5)
+        tk.Label(self.frame_land, text="Análisis Facial", bg="#ecf0f1", fg="#7f8c8d").pack()
+        
+        self.img_frame_land = tk.Frame(self.frame_land, bg="white", relief="sunken", bd=1)
+        self.img_frame_land.pack(fill="both", expand=True, pady=5)
+        self.lbl_landmarks = tk.Label(self.img_frame_land, bg="white", text="Sin datos biométricos")
+        self.lbl_landmarks.pack(expand=True)
+        
+        # Controls
+        btn_frame = tk.Frame(main_frame, bg="#ecf0f1")
+        btn_frame.pack(fill="x", pady=5)
+        
+        tk.Button(btn_frame, text="Cerrar", command=self.destroy, bg="#95a5a6", fg="white").pack(side="right", padx=5)
+
+    def load_data(self):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # Get Name
+            cursor.execute("SELECT nombre FROM personas WHERE id=?", (self.person_id,))
+            res = cursor.fetchone()
+            if res:
+                self.lbl_name.config(text=res[0])
+            
+            # Get Image and Landmarks
+            cursor.execute("SELECT imagen_original, rasgos_faciales FROM imagenes_persona WHERE persona_id=? LIMIT 1", (self.person_id,))
+            img_res = cursor.fetchone()
+            
+            if img_res and img_res[0]:
+                blob = img_res[0]
+                landmarks_json = img_res[1]
+                
+                image = Image.open(io.BytesIO(blob))
+                
+                # 1. Display Original
+                img_preview = image.copy()
+                img_preview.thumbnail((350, 350))
+                self.tk_img = ImageTk.PhotoImage(img_preview)
+                self.lbl_image.config(image=self.tk_img, text="")
+                
+                # 2. Display Landmarks
+                if landmarks_json:
+                    try:
+                        landmarks = json.loads(landmarks_json)
+                        img_vis = image.copy()
+                        draw = ImageDraw.Draw(img_vis)
+                        
+                        for feature, points_list in landmarks.items():
+                            # Convert to tuples of integers (JSON loads them as lists)
+                            points = [tuple(map(int, p)) for p in points_list]
+                            
+                            # Draw lines
+                            draw.line(points, fill="cyan", width=3)
+                            # Draw points
+                            for point in points:
+                                draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
+                        
+                        # Crop to face if possible? Or just show full image with landmarks?
+                        # Let's show full image with landmarks for context, resized
+                        img_vis.thumbnail((350, 350))
+                        self.tk_landmarks = ImageTk.PhotoImage(img_vis)
+                        self.lbl_landmarks.config(image=self.tk_landmarks, text="")
+                        
+                    except Exception as e:
+                        print(f"Error drawing landmarks: {e}")
+                        self.lbl_landmarks.config(text=f"Error: {e}")
+                else:
+                    self.lbl_landmarks.config(text="Sin datos biométricos guardados")
+            else:
+                self.lbl_image.config(text="Sin imagen guardada")
+                
+        except Exception as e:
+            messagebox.showerror("Error", f"Error cargando detalles: {e}")
+        finally:
+            if conn: conn.close()
+
+class EditPersonModal(tk.Toplevel):
+    def __init__(self, parent, person_id):
+        super().__init__(parent)
+        self.parent = parent
+        self.person_id = person_id
+        self.title("Editar Persona")
+        self.geometry("900x700")
+        self.configure(bg="#ecf0f1")
+        
+        self.img_path = None
+        self.face_encoding = None
+        self.face_landmarks = None
+        self.detected_age = 0
+        self.new_images = [] # List of (path, encoding, landmarks)
+        self.images_to_delete = [] # List of DB IDs
+        
+        self.create_widgets()
+        self.load_person_data()
+        
+    def create_widgets(self):
+        main_frame = tk.Frame(self, bg="#ecf0f1", padx=20, pady=20)
+        main_frame.pack(fill="both", expand=True)
+        
+        # --- Left Panel: Basic Info ---
+        left_panel = tk.LabelFrame(main_frame, text="Información Básica", bg="#ecf0f1", padx=10, pady=10)
+        left_panel.pack(side="left", fill="y", padx=5)
+        
+        tk.Label(left_panel, text="Nombre:", bg="#ecf0f1").pack(anchor="w")
+        self.ent_name = tk.Entry(left_panel, width=30)
+        self.ent_name.pack(fill="x", pady=5)
+        
+        tk.Label(left_panel, text="Género:", bg="#ecf0f1").pack(anchor="w")
+        self.var_gender = tk.StringVar(value="Masculino")
+        tk.Radiobutton(left_panel, text="Masculino", variable=self.var_gender, value="Masculino", bg="#ecf0f1").pack(anchor="w")
+        tk.Radiobutton(left_panel, text="Femenino", variable=self.var_gender, value="Femenino", bg="#ecf0f1").pack(anchor="w")
+        
+        tk.Label(left_panel, text="Edad:", bg="#ecf0f1").pack(anchor="w")
+        self.var_age = tk.IntVar(value=30)
+        tk.Scale(left_panel, from_=1, to=100, orient="horizontal", variable=self.var_age, bg="#ecf0f1").pack(fill="x")
+        
+        tk.Button(left_panel, text="Guardar Cambios", command=self.save_changes, bg="#27ae60", fg="white", font=("Arial", 12, "bold")).pack(fill="x", pady=20)
+        
+        # --- Right Panel: Image Gallery ---
+        right_panel = tk.LabelFrame(main_frame, text="Galería de Imágenes", bg="#ecf0f1", padx=10, pady=10)
+        right_panel.pack(side="right", fill="both", expand=True, padx=5)
+        
+        # Toolbar
+        toolbar = tk.Frame(right_panel, bg="#ecf0f1")
+        toolbar.pack(fill="x", pady=5)
+        tk.Button(toolbar, text="Añadir Nueva Foto", command=self.add_new_photo, bg="#3498db", fg="white").pack(side="left", padx=5)
+        tk.Button(toolbar, text="Eliminar Foto Seleccionada", command=self.delete_selected_photo, bg="#e74c3c", fg="white").pack(side="left", padx=5)
+        
+        # Preview Panel (Packed at BOTTOM to ensure visibility)
+        self.preview_frame = tk.LabelFrame(right_panel, text="Detalle y Análisis Facial", bg="#ecf0f1", height=250)
+        self.preview_frame.pack(side="bottom", fill="x", padx=5, pady=5)
+        self.preview_frame.pack_propagate(False) # Force height
+        
+        self.lbl_preview = tk.Label(self.preview_frame, text="Selecciona una imagen para ver el análisis", bg="#bdc3c7")
+        self.lbl_preview.pack(expand=True, fill="both", padx=5, pady=5)
+
+        # Gallery List (Treeview) - Takes remaining space
+        self.tree_gallery = ttk.Treeview(right_panel, columns=("ID", "Tipo"), show="tree headings", height=10)
+        self.tree_gallery.heading("#0", text="Miniatura")
+        self.tree_gallery.column("#0", width=100, anchor="center")
+        self.tree_gallery.heading("ID", text="ID")
+        self.tree_gallery.column("ID", width=50)
+        self.tree_gallery.heading("Tipo", text="Estado")
+        self.tree_gallery.column("Tipo", width=100)
+        
+        style = ttk.Style()
+        style.configure("Treeview", rowheight=80)
+        
+        self.tree_gallery.pack(side="top", fill="both", expand=True, pady=5)
+        self.tree_gallery.bind("<<TreeviewSelect>>", self.on_gallery_select)
+
+    def load_person_data(self):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # Get Basic Info
+            cursor.execute("SELECT nombre, genero, edad FROM personas WHERE id=?", (self.person_id,))
+            row = cursor.fetchone()
+            if row:
+                self.ent_name.insert(0, row[0])
+                self.var_gender.set(row[1])
+                self.var_age.set(row[2])
+            
+            # Get Images
+            self.gallery_images = {} # Keep references to PhotoImages
+            self.gallery_data = {} # Keep data (blob, landmarks)
+            
+            cursor.execute("SELECT id, imagen_original, rasgos_faciales FROM imagenes_persona WHERE persona_id=?", (self.person_id,))
+            rows = cursor.fetchall()
+            
+            for img_id, img_blob, landmarks_json in rows:
+                if img_blob:
+                    image = Image.open(io.BytesIO(img_blob))
+                    image.thumbnail((80, 80))
+                    tk_img = ImageTk.PhotoImage(image)
+                    self.gallery_images[img_id] = tk_img
+                    
+                    self.gallery_data[str(img_id)] = {
+                        'blob': img_blob,
+                        'landmarks': json.loads(landmarks_json) if landmarks_json else None
+                    }
+                    
+                    self.tree_gallery.insert("", "end", iid=str(img_id), text="", image=tk_img, values=(img_id, "Guardada"))
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"Error cargando datos: {e}")
+        finally:
+            if conn: conn.close()
+
+    def add_new_photo(self):
+        filename = filedialog.askopenfilename(filetypes=[("Archivos de Imagen", "*.jpg *.jpeg *.png *.bmp")])
+        if not filename: return
+        
+        try:
+            # Process Image (Detect Face & Landmarks)
+            image = face_recognition.load_image_file(filename)
+            face_locations = face_recognition.face_locations(image)
+            
+            if not face_locations:
+                messagebox.showwarning("Error", "No se detectó ningún rostro en la imagen.")
+                return
+                
+            # Use first face
+            top, right, bottom, left = face_locations[0]
+            face_encoding = face_recognition.face_encodings(image, [face_locations[0]])[0]
+            face_landmarks = face_recognition.face_landmarks(image, [face_locations[0]])[0]
+            
+            # Create Thumbnail for Gallery
+            pil_img = Image.open(filename)
+            pil_img.thumbnail((80, 80))
+            tk_img = ImageTk.PhotoImage(pil_img)
+            
+            # Generate Temp ID
+            import uuid
+            temp_id = f"new_{uuid.uuid4()}"
+            self.gallery_images[temp_id] = tk_img
+            
+            self.tree_gallery.insert("", "end", iid=temp_id, text="", image=tk_img, values=("N/A", "Nueva (Pendiente)"))
+            
+            # Store Data for Saving
+            with open(filename, "rb") as f:
+                img_blob = f.read()
+            
+            self.new_images.append({
+                'id': temp_id,
+                'blob': img_blob,
+                'encoding': face_encoding,
+                'landmarks': face_landmarks
+            })
+            
+            # Show larger preview with Landmarks
+            preview_img = Image.open(filename)
+            
+            # Draw Landmarks
+            draw = ImageDraw.Draw(preview_img)
+            for feature, points_list in face_landmarks.items():
+                draw.line(points_list, fill="cyan", width=3)
+                for point in points_list:
+                    draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
+            
+            preview_img.thumbnail((200, 200))
+            self.tk_preview = ImageTk.PhotoImage(preview_img)
+            self.lbl_preview.config(image=self.tk_preview, text="Análisis Completo")
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"Error procesando imagen: {e}")
+
+    def on_gallery_select(self, event):
+        selected = self.tree_gallery.selection()
+        if not selected: return
+        
+        item_id = selected[0]
+        values = self.tree_gallery.item(item_id)['values']
+        status = values[1]
+        
+        img_blob = None
+        landmarks = None
+        
+        if status == "Guardada":
+            if item_id in self.gallery_data:
+                img_blob = self.gallery_data[item_id]['blob']
+                landmarks = self.gallery_data[item_id]['landmarks']
+        elif status == "Nueva (Pendiente)":
+            # Find in new_images
+            for img in self.new_images:
+                if img['id'] == item_id:
+                    img_blob = img['blob']
+                    landmarks = img['landmarks']
+                    break
+        
+        if img_blob:
+            try:
+                image = Image.open(io.BytesIO(img_blob))
+                
+                # Draw Landmarks
+                if landmarks:
+                    draw = ImageDraw.Draw(image)
+                    if isinstance(landmarks, dict): # Format: {feature: [points]}
+                        for feature, points_list in landmarks.items():
+                            points = [tuple(map(int, p)) for p in points_list]
+                            draw.line(points, fill="cyan", width=3)
+                            for point in points:
+                                draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
+                    elif isinstance(landmarks, list): # Legacy format?
+                         pass
+                
+                image.thumbnail((200, 200))
+                self.tk_preview = ImageTk.PhotoImage(image)
+                self.lbl_preview.config(image=self.tk_preview, text="Análisis Visualizado")
+            except Exception as e:
+                print(f"Error showing preview: {e}")
+
+    def delete_selected_photo(self):
+        selected = self.tree_gallery.selection()
+        if not selected: return
+        
+        item_id = selected[0]
+        values = self.tree_gallery.item(item_id)['values']
+        status = values[1]
+        
+        if status == "Guardada":
+            # Mark for deletion from DB
+            if messagebox.askyesno("Confirmar", "¿Marcar esta imagen para eliminar?"):
+                self.images_to_delete.append(item_id)
+                self.tree_gallery.item(item_id, values=(item_id, "A ELIMINAR"))
+                # Visual feedback (maybe strike through text or change color? Treeview is limited)
+        elif status == "Nueva (Pendiente)":
+            # Remove from new_images list
+            self.tree_gallery.delete(item_id)
+            self.new_images = [img for img in self.new_images if img['id'] != item_id]
+
+    def save_changes(self):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            
+            # 1. Update Basic Info
+            cursor.execute("UPDATE personas SET nombre=?, genero=?, edad=? WHERE id=?",
+                           (self.ent_name.get(), self.var_gender.get(), self.var_age.get(), self.person_id))
+            
+            # 2. Delete Marked Images
+            for img_id in self.images_to_delete:
+                cursor.execute("DELETE FROM imagenes_persona WHERE id=?", (img_id,))
+            
+            # 3. Insert New Images
+            print(f"DEBUG: Saving {len(self.new_images)} new images...")
+            for img_data in self.new_images:
+                encoding_blob = img_data['encoding'].tobytes()
+                landmarks_json = json.dumps(img_data['landmarks'])
+                
+                cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?)",
+                               (self.person_id, img_data['blob'], encoding_blob, landmarks_json))
+                print(f"DEBUG: Inserted image for person {self.person_id}")
+            
+            conn.commit()
+            messagebox.showinfo("Éxito", "Cambios guardados correctamente.")
+            self.parent.refresh_person_list()
+            self.destroy()
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"Error guardando cambios: {e}")
+        finally:
+            if conn: conn.close()
+
+if __name__ == "__main__":
+    app = FaceSearchApp()
+    app.protocol("WM_DELETE_WINDOW", app.on_closing)
+    app.mainloop()
