@@ -12,30 +12,78 @@ import sqlite3
 import numpy as np
 import security_utils
 import winsound # Added for sound alert
+import gui_tracking # New modular GUI for Tracking
+import uuid # For thread safety
 
-# Sound File Path
-MATCH_SOUND_PATH = r"r:\C plus plus\General_NetSDK_Eng_Win64_IS_V3.060.0000001.0.R.250812\Demo\PythonFaceSearch\724429__riley_garinger__dsgnwhsh-doppler-flyby-08_zipping-scifi-bulletby-sweetener.wav"
 
-# Try to import OpenCV and face_recognition
+import sys
+
+
+# ... (imports)
+
+# --- OPTIONAL IMPORTS FOR LOCAL SEARCH ---
 try:
     import cv2
     import face_recognition
     from PIL import Image, ImageTk, ImageDraw
-    try:
-        from deepface import DeepFace
-        DEEPFACE_AVAILABLE = True
-    except ImportError:
-        DEEPFACE_AVAILABLE = False
-        print("DeepFace not found. Advanced models disabled.")
     LOCAL_SEARCH_AVAILABLE = True
-except ImportError:
+except ImportError as e:
+    print(f"Local search not available: {e}")
     LOCAL_SEARCH_AVAILABLE = False
-    print("OpenCV, face_recognition, or Pillow not found. Local search disabled.")
+    # Define dummy variables to prevent NameError if used in type hinting or dead code
+    cv2 = None
+    face_recognition = None
+    Image = None
+    ImageTk = None
+    ImageDraw = None
+
+# --- OPTIONAL IMPORTS FOR DEEPFACE ---
+try:
+    from deepface import DeepFace
+    DEEPFACE_AVAILABLE = True
+except Exception as e:
+    print(f"DeepFace not available: {e}")
+    DEEPFACE_AVAILABLE = False
+
+
+def resource_path(relative_path):
+    """ Get absolute path to resource, works for dev and for PyInstaller """
+    try:
+        # PyInstaller creates a temp folder and stores path in _MEIPASS
+        base_path = sys._MEIPASS
+    except Exception:
+        base_path = os.path.abspath(".")
+        # Check if _internal exists (PyInstaller 6+ onedir)
+        if getattr(sys, 'frozen', False) and not hasattr(sys, '_MEIPASS'):
+             internal_path = os.path.join(os.path.dirname(sys.executable), "_internal")
+             if os.path.exists(internal_path):
+                 base_path = internal_path
+
+    return os.path.join(base_path, relative_path)
+
+# Sound File Path
+MATCH_SOUND_PATH = resource_path("sweetener.wav")
+
+# ... (imports continued)
 
 # --- SDK CONFIGURATION ---
-SDK_PATH = r"r:\C plus plus\General_NetSDK_Eng_Win64_IS_V3.060.0000001.0.R.250812\Bin"
+# SDK is external, usually in the same folder as the exe or in a specific lib folder
+# For portable build, we expect 'libs' folder next to executable or inside if bundled
+# Let's assume we bundle the DLLs into the root of the dist or use a relative 'libs' folder
+# If bundled with PyInstaller --add-binary, they will be in sys._MEIPASS
+# But NetSDK might need other files in its folder.
+# Strategy: Look in _MEIPASS first, then local 'Bin' or 'libs'
+
+SDK_PATH = resource_path("Bin") # Expecting Bin folder to be bundled
+if not os.path.exists(SDK_PATH):
+     # Fallback to local dev path if not found (e.g. not bundled correctly)
+     SDK_PATH = r"r:\C plus plus\General_NetSDK_Eng_Win64_IS_V3.060.0000001.0.R.250812\Bin"
+
 if hasattr(os, 'add_dll_directory'):
-    os.add_dll_directory(SDK_PATH)
+    try:
+        os.add_dll_directory(SDK_PATH)
+    except Exception:
+        pass
 else:
     os.environ['PATH'] = SDK_PATH + os.pathsep + os.environ['PATH']
 
@@ -118,7 +166,29 @@ import report_generator
 
 # --- Global Constants ---
 # Database is located in the root project directory (2 levels up)
-DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../face_search.db"))
+# For frozen app, we might want it in the same folder as the exe
+if getattr(sys, 'frozen', False):
+    # If frozen, look in the same folder as the executable first
+    root_db = os.path.join(os.path.dirname(sys.executable), "face_search.db")
+    if os.path.exists(root_db):
+        DB_PATH = root_db
+    else:
+        # Look in _internal (PyInstaller 6+)
+        internal_db = os.path.join(os.path.dirname(sys.executable), "_internal", "face_search.db")
+        if os.path.exists(internal_db):
+            DB_PATH = internal_db
+        else:
+            # Default to root (will create new if not found anywhere)
+            DB_PATH = root_db
+else:
+    # Dev mode
+    # Check if DB exists in current directory (New Location)
+    if os.path.exists("face_search.db"):
+        DB_PATH = os.path.abspath("face_search.db")
+    else:
+        # Fallback to old structure (Original Location)
+        DB_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../face_search.db"))
+
 print(f"Usando Base de Datos en: {DB_PATH}")
 
 def init_db():
@@ -217,6 +287,16 @@ class FaceSearchApp(tk.Tk):
         self.stop_event = threading.Event()
         self.roi = None # Region of Interest
         self.roi = None # Region of Interest
+        
+        # Playback Control Flags
+        self.paused = False
+        self.step_once = False
+        self.playback_speed = 1.0 # 1.0, 2.0, 4.0, 8.0
+        self.is_muted = False
+        self.is_muted = False
+        self.seek_request = None # None or frame_number
+        self.search_id = None # Unique ID for current search thread
+
         self.create_menu()
         self.create_widgets()
         
@@ -254,11 +334,17 @@ class FaceSearchApp(tk.Tk):
         self.tab_search = tk.Frame(self.notebook, bg="#2c3e50")
         self.tab_db = tk.Frame(self.notebook, bg="#2c3e50")
 
+
         self.notebook.add(self.tab_search, text="Búsqueda")
         self.notebook.add(self.tab_db, text="Base de Datos")
 
+        # --- New Tracking Tab (Modular) ---
+        self.tracking_tab = gui_tracking.TrackingTab(self.notebook)
+
         self.setup_search_tab()
         self.setup_db_tab()
+        # self.setup_tracking_tab() # Removed inline method
+
 
     def setup_search_tab(self):
         main_frame = self.tab_search
@@ -460,9 +546,46 @@ class FaceSearchApp(tk.Tk):
         self.video_label = tk.Label(self.preview_frame, bg="black")
         self.video_label.pack(expand=True)
 
-        self.progress = ttk.Progressbar(main_frame, orient="horizontal", length=100, mode="determinate")
-        self.progress.pack(fill="x", pady=5)
-        self.progress.pack_forget()
+        # --- Time Control & Progress ---
+        self.control_frame = tk.Frame(main_frame, bg="#2c3e50")
+        self.control_frame.pack(fill="x", pady=5)
+        self.control_frame.pack_forget()
+
+        self.lbl_current_time = tk.Label(self.control_frame, text="00:00:00", bg="#2c3e50", fg="white", font=("Consolas", 10))
+        self.lbl_current_time.pack(side="left", padx=5)
+
+        self.time_slider = tk.Scale(self.control_frame, from_=0, to=100, orient="horizontal", bg="#2c3e50", fg="white", highlightthickness=0)
+        self.time_slider.pack(side="left", fill="x", expand=True, padx=5)
+        # Bind slider release to seek
+        self.time_slider.bind("<ButtonRelease-1>", self.on_seek) 
+
+        self.lbl_total_time = tk.Label(self.control_frame, text="00:00:00", bg="#2c3e50", fg="white", font=("Consolas", 10))
+        self.lbl_total_time.pack(side="right", padx=5)
+
+        # --- Playback Buttons Frame ---
+        self.playback_btns_frame = tk.Frame(self.control_frame, bg="#2c3e50")
+        self.playback_btns_frame.pack(side="bottom", fill="x", pady=2)
+
+        # Mute
+        self.btn_mute = tk.Button(self.playback_btns_frame, text="🔊", command=self.toggle_mute, width=3, bg="#95a5a6", fg="white")
+        self.btn_mute.pack(side="left", padx=5)
+
+        # Center Controls Container
+        center_ctrls = tk.Frame(self.playback_btns_frame, bg="#2c3e50")
+        center_ctrls.pack(side="left", expand=True)
+
+        # Pause/Play
+        self.btn_pause = tk.Button(center_ctrls, text="⏸", command=self.toggle_pause, width=4, bg="#f39c12", fg="white", font=("Arial", 12, "bold"))
+        self.btn_pause.pack(side="left", padx=5)
+
+        # Step
+        self.btn_step = tk.Button(center_ctrls, text="⏯", command=self.step_frame, width=4, bg="#3498db", fg="white", state="disabled")
+        self.btn_step.pack(side="left", padx=5)
+
+        # Fast Forward
+        self.btn_ff = tk.Button(center_ctrls, text="⏩ 1x", command=self.toggle_fast_forward, width=6, bg="#9b59b6", fg="white")
+        self.btn_ff.pack(side="left", padx=5)
+
 
         # --- Bottom Section: Logs & Match Preview (Split) ---
         self.bottom_split = tk.PanedWindow(main_frame, orient="horizontal", bg="#2c3e50", sashwidth=5)
@@ -490,6 +613,8 @@ class FaceSearchApp(tk.Tk):
 
         # Initialize UI state
         self.toggle_mode()
+
+
 
     def log(self, message):
         self.log_text.insert(tk.END, f"[{datetime.now().strftime('%H:%M:%S')}] {message}\n")
@@ -537,7 +662,7 @@ class FaceSearchApp(tk.Tk):
             self.end_time_entry.grid()
             
             self.preview_frame.pack_forget()
-            self.progress.pack_forget()
+            self.control_frame.pack_forget()
         else:
             # Hide Login, Show Video, Hide Dates
             self.login_frame.pack_forget()
@@ -553,7 +678,7 @@ class FaceSearchApp(tk.Tk):
             self.end_time_entry.grid_remove()
             
             self.preview_frame.pack(fill="x", pady=5, before=self.bottom_split)
-            self.progress.pack(fill="x", pady=5, before=self.bottom_split)
+            self.control_frame.pack(fill="x", pady=5, before=self.bottom_split)
 
 
 
@@ -779,8 +904,35 @@ class FaceSearchApp(tk.Tk):
         except ValueError:
             return None
 
+    def parse_dav_filename(self, filename):
+        """
+        Parses DAV filename to extract start and end datetime.
+        Format: Cut0_YYYYMMDDHHMMSS_YYYYMMDDHHMMSS.dav
+        Returns: (start_dt, end_dt) or (None, None)
+        """
+        try:
+            basename = os.path.basename(filename)
+            # Remove extension
+            name_without_ext = os.path.splitext(basename)[0]
+            parts = name_without_ext.split('_')
+            
+            if len(parts) >= 3:
+                start_str = parts[-2]
+                end_str = parts[-1]
+                
+                # Check length to ensure it matches YYYYMMDDHHMMSS (14 chars)
+                if len(start_str) == 14 and len(end_str) == 14:
+                    start_dt = datetime.strptime(start_str, "%Y%m%d%H%M%S")
+                    end_dt = datetime.strptime(end_str, "%Y%m%d%H%M%S")
+                    return start_dt, end_dt
+            return None, None
+        except Exception as e:
+            print(f"Error parsing DAV filename: {e}")
+            return None, None
+
     def stop_search(self):
         if self.is_searching:
+            self.is_searching = False # Signal loop to stop
             self.stop_event.set()
             self.log("Deteniendo búsqueda...")
             self.stop_btn.config(state="disabled")
@@ -814,9 +966,10 @@ class FaceSearchApp(tk.Tk):
             # Run search in thread to not freeze GUI
             self.stop_event.clear()
             self.is_searching = True
+            self.search_id = uuid.uuid4() # Generate new ID
             self.search_btn.config(state="disabled")
             self.stop_btn.config(state="normal")
-            threading.Thread(target=self._search_thread, args=(img_path, start_t, end_t)).start()
+            threading.Thread(target=self._search_thread, args=(img_path, start_t, end_t, self.search_id)).start()
         
         elif mode == "local":
             video_path = self.video_path_var.get()
@@ -826,9 +979,10 @@ class FaceSearchApp(tk.Tk):
             
             self.stop_event.clear()
             self.is_searching = True
+            self.search_id = uuid.uuid4() # Generate new ID
             self.search_btn.config(state="disabled")
             self.stop_btn.config(state="normal")
-            threading.Thread(target=self._search_local_thread, args=(img_path, video_path, search_type)).start()
+            threading.Thread(target=self._search_local_thread, args=(img_path, video_path, search_type, self.search_id)).start()
 
     def parse_seconds(self, time_str):
         if not time_str: return 0
@@ -849,6 +1003,10 @@ class FaceSearchApp(tk.Tk):
         self.video_label.config(image=img)
         self.video_label.image = img
 
+    def _update_time_ui(self, current_sec, time_str):
+        self.time_slider.set(current_sec)
+        self.lbl_current_time.config(text=time_str)
+
 
 
     def update_match_preview(self, img_tk, timestamp):
@@ -857,7 +1015,7 @@ class FaceSearchApp(tk.Tk):
         self.lbl_match_info.configure(text=f"Detectado en: {timestamp}")
 
 
-    def _search_thread(self, img_path, start_t, end_t):
+    def _search_thread(self, img_path, start_t, end_t, my_search_id):
         self.log("Iniciando búsqueda...")
         
         with open(img_path, "rb") as f:
@@ -944,8 +1102,55 @@ class FaceSearchApp(tk.Tk):
         except Exception as e:
             print(f"Error saving match: {e}")
 
-    def _search_local_thread(self, img_path, video_path, search_mode):
+    def toggle_pause(self):
+        self.paused = not self.paused
+        if self.paused:
+            self.btn_pause.config(text="▶", bg="#27ae60") # Play icon
+            self.btn_step.config(state="normal")
+            self.log("Video Pausado.")
+        else:
+            self.btn_pause.config(text="⏸", bg="#f39c12") # Pause icon
+            self.btn_step.config(state="disabled")
+            self.log("Video Reanudado.")
+
+    def step_frame(self):
+        if self.paused:
+            self.step_once = True
+
+    def toggle_fast_forward(self):
+        speeds = [1.0, 2.0, 4.0, 8.0]
+        try:
+            current_idx = speeds.index(self.playback_speed)
+            next_idx = (current_idx + 1) % len(speeds)
+            self.playback_speed = speeds[next_idx]
+        except ValueError:
+            self.playback_speed = 1.0
+        
+        self.btn_ff.config(text=f"⏩ {int(self.playback_speed)}x")
+        self.log(f"Velocidad de reproducción: {self.playback_speed}x")
+
+    def toggle_mute(self):
+        self.is_muted = not self.is_muted
+        if self.is_muted:
+            self.btn_mute.config(text="🔇", bg="#c0392b")
+        else:
+            self.btn_mute.config(text="🔊", bg="#95a5a6")
+
+    def on_seek(self, event):
+        # Event gives x coordinate, but we want the value from the scale
+        try:
+            val = self.time_slider.get()
+            self.seek_request = float(val)
+            self.log(f"Saltando a: {timedelta(seconds=int(val))}")
+        except Exception as e:
+            print(f"Seek error: {e}")
+
+    def _search_local_thread(self, img_path, video_path, search_mode, my_search_id):
         self.log("Iniciando búsqueda en video local...")
+        
+        # ... (rest of init code) ...
+
+        # Process frames
         
         # 1. Load Reference / Database
         ref_encoding = None
@@ -1016,11 +1221,69 @@ class FaceSearchApp(tk.Tk):
             return
 
         fps = cap.get(cv2.CAP_PROP_FPS)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        duration_sec = total_frames / fps if fps > 0 else 0
+        
+        # Parse DAV filename for absolute time
+        dav_start_dt, dav_end_dt = self.parse_dav_filename(video_path)
+        if dav_start_dt:
+            self.log(f"Video DAV detectado. Inicio: {dav_start_dt}")
+        
+        # Update Slider Range & Total Time Label
+        self.time_slider.config(to=duration_sec)
+        self.lbl_total_time.config(text=str(timedelta(seconds=int(duration_sec))))
+
         frame_count = 0
         matches_found = 0
         
         # Process frames
-        while self.is_searching:
+        while self.is_searching and self.search_id == my_search_id:
+            # --- Playback Control Logic ---
+            
+            # 1. Handle Seek
+            if self.seek_request is not None:
+                target_sec = self.seek_request
+                target_frame = int(target_sec * fps)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                frame_count = target_frame
+                self.seek_request = None
+                # If paused, read one frame to update view then stay paused
+                if self.paused:
+                    ret, frame = cap.read()
+                    if ret:
+                        # Update view logic (simplified copy from below)
+                        try:
+                            h, w = frame.shape[:2]
+                            aspect_ratio = w / h
+                            target_w, target_h = 320, 240
+                            if w > h: new_w = target_w; new_h = int(target_w / aspect_ratio)
+                            else: new_h = target_h; new_w = int(target_h * aspect_ratio)
+                            display_frame = cv2.resize(frame, (new_w, new_h))
+                            img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
+                            imgtk = ImageTk.PhotoImage(image=img)
+                            self.after(0, lambda: self._update_video_label(imgtk))
+                        except: pass
+                    continue
+
+            # 2. Handle Pause
+            if self.paused:
+                if self.step_once:
+                    self.step_once = False
+                    # Proceed to read ONE frame
+                else:
+                    time.sleep(0.1)
+                    continue
+
+            # 3. Handle Speed (Skip frames)
+            # If speed > 1.0, we skip frames. 
+            # E.g., 2x -> read 2, process last. 4x -> read 4, process last.
+            # Simple implementation: Loop skip
+            skip_count = int(self.playback_speed) - 1
+            for _ in range(skip_count):
+                cap.read() # Discard
+                frame_count += 1
+            
+            # Read the actual frame to process
             ret, frame = cap.read()
             if not ret:
                 break
@@ -1148,14 +1411,20 @@ class FaceSearchApp(tk.Tk):
                 ts_str = str(timedelta(seconds=int(timestamp)))
                 self.log(f"COINCIDENCIA ENCONTRADA en {ts_str} (Frame {frame_count})")
                 
-                # Play sound
-                current_time = time.time()
-                if not hasattr(self, 'last_sound_time') or (current_time - self.last_sound_time > 2.0):
-                    try:
-                        winsound.PlaySound(MATCH_SOUND_PATH, winsound.SND_FILENAME | winsound.SND_ASYNC)
-                        self.last_sound_time = current_time
-                    except Exception as e:
-                        print(f"Error playing sound: {e}")
+                # Play sound (Check Mute)
+                if not self.is_muted:
+                    current_time = time.time()
+                    if not hasattr(self, 'last_sound_time') or (current_time - self.last_sound_time > 2.0):
+                        if os.path.exists(MATCH_SOUND_PATH):
+                            try:
+                                winsound.PlaySound(MATCH_SOUND_PATH, winsound.SND_FILENAME | winsound.SND_ASYNC)
+                                self.last_sound_time = current_time
+                            except Exception as e:
+                                print(f"Error playing sound: {e}")
+                        else:
+                            # Optional: Play system beep if file missing
+                            # winsound.MessageBeep()
+                            pass
 
             # Update Video Preview
             try:
@@ -1179,7 +1448,18 @@ class FaceSearchApp(tk.Tk):
             except Exception as e:
                 pass
             
-            # Update Progress
+            # Update Progress & Time
+            current_sec = frame_count / fps if fps > 0 else 0
+            
+            # Calculate Absolute Time
+            if dav_start_dt:
+                current_abs_time = dav_start_dt + timedelta(seconds=current_sec)
+                time_str = current_abs_time.strftime("%H:%M:%S")
+            else:
+                time_str = str(timedelta(seconds=int(current_sec)))
+            
+            # Update UI (Thread-safe)
+            self.after(0, lambda v=current_sec, t=time_str: self._update_time_ui(v, t))
         
         cap.release()
         self.log(f"Búsqueda finalizada. Coincidencias encontradas: {matches_found}")
@@ -1915,18 +2195,18 @@ class AddPersonModal(tk.Toplevel):
             # Load Full Image
             img_pil_full = Image.open(filename)
             
-            # 1. Display Original (Thumbnail)
+            # 1. Display Original (Thumbnail) - Schedule on Main Thread
             img_preview = img_pil_full.copy()
             img_preview.thumbnail((200, 200))
-            self.tk_orig = ImageTk.PhotoImage(img_preview)
-            self.lbl_original.config(image=self.tk_orig, text="")
+            # Pass PIL Image, NOT PhotoImage
+            self.after(0, lambda: self._update_original_preview(img_preview))
 
             # 2. Face Recognition (Encoding)
             rgb_img = face_recognition.load_image_file(filename)
             
             locs = face_recognition.face_locations(rgb_img)
             if not locs:
-                messagebox.showerror("Error", "No se detectó ningún rostro.")
+                self.after(0, lambda: messagebox.showerror("Error", "No se detectó ningún rostro."))
                 return
             
             self.face_encoding = face_recognition.face_encodings(rgb_img, locs)[0]
@@ -1953,8 +2233,8 @@ class AddPersonModal(tk.Toplevel):
             face_crop = img_vis.crop((left, top, right, bottom))
             face_crop.thumbnail((200, 200))
             
-            self.tk_landmarks = ImageTk.PhotoImage(face_crop)
-            self.lbl_landmarks.config(image=self.tk_landmarks, text="")
+            # Pass PIL Image, NOT PhotoImage
+            self.after(0, lambda: self._update_landmark_preview(face_crop))
             
             # 5. DeepFace (Age)
             if DEEPFACE_AVAILABLE:
@@ -1966,13 +2246,26 @@ class AddPersonModal(tk.Toplevel):
                         result = objs
                     
                     self.detected_age = result['age']
-                    self.var_age.set(self.detected_age)
-                    self.lbl_age_hint.config(text=f"(Detectado: {self.detected_age})")
+                    self.after(0, lambda: self._update_age_ui(self.detected_age))
                 except Exception as e:
                     print(f"DeepFace error: {e}")
 
         except Exception as e:
-            messagebox.showerror("Error", f"Error procesando imagen: {e}")
+            self.after(0, lambda: messagebox.showerror("Error", f"Error procesando imagen: {e}"))
+
+    def _update_original_preview(self, pil_img):
+        # Create PhotoImage HERE (Main Thread)
+        self.tk_orig = ImageTk.PhotoImage(pil_img)
+        self.lbl_original.config(image=self.tk_orig, text="")
+
+    def _update_landmark_preview(self, pil_img):
+        # Create PhotoImage HERE (Main Thread)
+        self.tk_landmarks = ImageTk.PhotoImage(pil_img)
+        self.lbl_landmarks.config(image=self.tk_landmarks, text="")
+
+    def _update_age_ui(self, age):
+        self.var_age.set(age)
+        self.lbl_age_hint.config(text=f"(Detectado: {age})")
 
     def save_person(self):
         name = self.ent_name.get()
