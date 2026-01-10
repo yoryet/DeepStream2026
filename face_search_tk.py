@@ -296,6 +296,7 @@ class FaceSearchApp(tk.Tk):
         self.is_muted = False
         self.seek_request = None # None or frame_number
         self.search_id = None # Unique ID for current search thread
+        self.ref_encoding = None # Initialize ref_encoding
 
         self.create_menu()
         self.create_widgets()
@@ -309,6 +310,12 @@ class FaceSearchApp(tk.Tk):
     def disconnect_cb(self, lLoginID, pchDVRIP, nDVRPort, dwUser):
         self.log(f"Disconnected from {pchDVRIP}")
         self.set_status("Disconnected", "red")
+
+        # Check Sound File
+        if not os.path.exists(MATCH_SOUND_PATH):
+            self.log("ADVERTENCIA: Archivo de sonido 'sweetener.wav' no encontrado.")
+        else:
+            self.log("Sistema de sonido listo.")
 
     def create_widgets(self):
         style = ttk.Style()
@@ -455,6 +462,14 @@ class FaceSearchApp(tk.Tk):
         self.lbl_roi_status = tk.Label(s_grid, text="Zona: Toda la pantalla", bg="#2c3e50", fg="#95a5a6", font=("Arial", 8))
         self.lbl_roi_status.grid(row=3, column=1, sticky="w", padx=5) # Below video entry
 
+        # Zoom Monitor Controls
+        self.btn_zoom_roi = tk.Button(self.vid_btn_frame, text="Monitor Zoom", command=self.select_zoom_roi, bg="#8e44ad", fg="white")
+        self.btn_zoom_roi.pack(side="left", padx=2)
+        
+        self.zoom_roi = None
+        self.zoom_window = None
+        self.lbl_zoom_view = None
+
         # Video Time Range (Local Mode)
         self.lbl_vid_range = ttk.Label(s_grid, text="Rango Video (MM:SS):")
         self.lbl_vid_range.grid(row=4, column=0, sticky="w")
@@ -470,6 +485,24 @@ class FaceSearchApp(tk.Tk):
         
         self.ent_vid_end = ttk.Entry(range_frame, width=8)
         self.ent_vid_end.pack(side="left", padx=2)
+
+        self.ent_vid_end = ttk.Entry(range_frame, width=8)
+        self.ent_vid_end.pack(side="left", padx=2)
+        
+        # --- Visual Enhancements Controls ---
+        vis_frame = tk.LabelFrame(self.tab_search, text="Mejoras Visuales (Solo Vista)", bg="#2c3e50", fg="white")
+        vis_frame.pack(fill="x", padx=10, pady=5)
+        
+        tk.Label(vis_frame, text="Brillo:", bg="#2c3e50", fg="white").pack(side="left", padx=5)
+        self.brightness_var = tk.DoubleVar(value=0)
+        tk.Scale(vis_frame, from_=-100, to=100, orient="horizontal", variable=self.brightness_var, bg="#2c3e50", fg="white", length=100, showvalue=0).pack(side="left", padx=5)
+        
+        tk.Label(vis_frame, text="Contraste:", bg="#2c3e50", fg="white").pack(side="left", padx=5)
+        self.contrast_var = tk.DoubleVar(value=1.0)
+        tk.Scale(vis_frame, from_=0.5, to=3.0, resolution=0.1, orient="horizontal", variable=self.contrast_var, bg="#2c3e50", fg="white", length=100, showvalue=0).pack(side="left", padx=5)
+        
+        tk.Button(vis_frame, text="Reset", command=self.reset_visuals, bg="#7f8c8d", fg="white", font=("Arial", 8)).pack(side="left", padx=10)
+        # ------------------------------------
 
         # AI Model Selection
         ttk.Label(s_grid, text="Modelo IA:").grid(row=6, column=0, sticky="w", pady=5)
@@ -800,13 +833,23 @@ class FaceSearchApp(tk.Tk):
         
         btn_frame = tk.Frame(self.roi_win)
         btn_frame.pack(pady=5)
+        
+        # Checkbox for Unified Zoom
+        self.var_enable_zoom = tk.BooleanVar(value=False)
+        tk.Checkbutton(self.roi_win, text="Activar Monitor de Zoom para esta zona", variable=self.var_enable_zoom, bg="#f1c40f").pack(pady=2)
+        
         tk.Button(btn_frame, text="Confirmar", command=self.confirm_roi, bg="#27ae60", fg="white").pack(side="left", padx=5)
         tk.Button(btn_frame, text="Limpiar / Toda la Pantalla", command=self.clear_roi, bg="#e74c3c", fg="white").pack(side="left", padx=5)
 
         # Mouse Events
+        # Mouse Events
+        # Store Aspect Ratio
+        self.video_aspect_ratio = w / h
+        
+        # Bind Handlers (Re-using the Zoom logic for fixed aspect ratio)
         self.roi_canvas.bind("<Button-1>", self.start_rect)
-        self.roi_canvas.bind("<B1-Motion>", self.draw_rect)
-        self.roi_canvas.bind("<ButtonRelease-1>", self.end_rect)
+        self.roi_canvas.bind("<B1-Motion>", self.draw_rect_zoom)
+        self.roi_canvas.bind("<ButtonRelease-1>", self.end_rect_zoom)
         
         self.rect_start = None
         self.rect_id = None
@@ -850,6 +893,12 @@ class FaceSearchApp(tk.Tk):
         if self.temp_roi:
             self.roi = self.temp_roi
             self.lbl_roi_status.config(text=f"Zona: Definida ({self.roi[2]}x{self.roi[3]})", fg="#27ae60")
+            
+            # Unified Zoom Activation
+            if self.var_enable_zoom.get():
+                self.zoom_roi = self.roi
+                self.open_zoom_monitor()
+            
             self.roi_win.destroy()
         else:
             messagebox.showwarning("Aviso", "Por favor dibuje un recuadro válido.")
@@ -858,6 +907,195 @@ class FaceSearchApp(tk.Tk):
         self.roi = None
         self.lbl_roi_status.config(text="Zona: Toda la pantalla", fg="#95a5a6")
         self.roi_win.destroy()
+
+    def select_zoom_roi(self):
+        # Re-use the ROI selection logic but for Zoom
+        video_path = self.video_path_var.get()
+        if not os.path.exists(video_path):
+            messagebox.showerror("Error", "Seleccione un video válido primero.")
+            return
+
+        cap = cv2.VideoCapture(video_path)
+        ret, frame = cap.read()
+        cap.release()
+
+        if not ret: return
+
+        self.roi_win = tk.Toplevel(self)
+        self.roi_win.title("Seleccionar Zona para Monitor de Zoom")
+        self.roi_win.geometry("800x600")
+        
+        h, w = frame.shape[:2]
+        scale = min(800/w, 600/h)
+        new_w, new_h = int(w * scale), int(h * scale)
+        self.roi_scale = scale
+        
+        resized_frame = cv2.resize(frame, (new_w, new_h))
+        self.roi_img_cv = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
+        self.roi_img_pil = Image.fromarray(self.roi_img_cv)
+        self.roi_img_tk = ImageTk.PhotoImage(self.roi_img_pil)
+        
+        self.roi_canvas = tk.Canvas(self.roi_win, width=new_w, height=new_h, cursor="cross")
+        self.roi_canvas.pack()
+        self.roi_canvas.create_image(0, 0, anchor="nw", image=self.roi_img_tk)
+        
+        tk.Label(self.roi_win, text="Dibuje el recuadro a monitorear con Zoom.", bg="#8e44ad", fg="white").pack(fill="x")
+        
+        btn_frame = tk.Frame(self.roi_win)
+        btn_frame.pack(pady=5)
+        tk.Button(btn_frame, text="Confirmar Zoom", command=self.confirm_zoom_roi, bg="#27ae60", fg="white").pack(side="left", padx=5)
+        
+        self.rect_start = None
+        self.rect_id = None
+        self.temp_roi = None
+        
+        # Store Aspect Ratio for Zoom Selection
+        self.video_aspect_ratio = w / h
+        
+        # Bind Zoom Specific Handlers
+        self.roi_canvas.bind("<Button-1>", self.start_rect)
+        self.roi_canvas.bind("<B1-Motion>", self.draw_rect_zoom)
+        self.roi_canvas.bind("<ButtonRelease-1>", self.end_rect_zoom)
+
+    def draw_rect_zoom(self, event):
+        if self.rect_start:
+            x0, y0 = self.rect_start
+            x1 = event.x
+            
+            # Enforce Aspect Ratio (Height depends on Width)
+            current_w = x1 - x0
+            current_h = int(current_w / self.video_aspect_ratio)
+            y1 = y0 + current_h
+            
+            if self.rect_id:
+                self.roi_canvas.delete(self.rect_id)
+            self.rect_id = self.roi_canvas.create_rectangle(x0, y0, x1, y1, outline="magenta", width=2)
+
+    def end_rect_zoom(self, event):
+        if self.rect_start:
+            x0, y0 = self.rect_start
+            x1 = event.x
+            
+            # Enforce Aspect Ratio
+            current_w = x1 - x0
+            current_h = int(current_w / self.video_aspect_ratio)
+            y1 = y0 + current_h
+            
+            # Normalize
+            x = min(x0, x1)
+            y = min(y0, y1)
+            w = abs(x1 - x0)
+            h = abs(y1 - y0)
+            
+            if w > 10 and h > 10:
+                # Scale back
+                orig_x = int(x / self.roi_scale)
+                orig_y = int(y / self.roi_scale)
+                orig_w = int(w / self.roi_scale)
+                orig_h = int(h / self.roi_scale)
+                self.temp_roi = (orig_x, orig_y, orig_w, orig_h)
+            else:
+                self.temp_roi = None
+
+    def confirm_zoom_roi(self):
+        if self.temp_roi:
+            self.zoom_roi = self.temp_roi
+            self.roi_win.destroy()
+            self.open_zoom_monitor()
+        else:
+            messagebox.showwarning("Aviso", "Dibuje un recuadro válido.")
+
+    def reset_visuals(self):
+        self.brightness_var.set(0)
+        self.contrast_var.set(1.0)
+
+    def update_zoom_monitor(self, frame):
+        """Updates the zoom monitor window with the current frame."""
+        if self.zoom_roi and self.lbl_zoom_view and self.zoom_window and self.zoom_window.winfo_exists():
+            try:
+                zx, zy, zw, zh = self.zoom_roi
+                # Ensure bounds
+                h, w = frame.shape[:2]
+                zx = max(0, zx); zy = max(0, zy)
+                zw = min(w - zx, zw); zh = min(h - zy, zh)
+                
+                if zw > 0 and zh > 0:
+                    zoom_crop = frame[zy:zy+zh, zx:zx+zw]
+                    
+                    # Resize to fit window dynamically
+                    win_w = self.zoom_window.winfo_width()
+                    win_h = self.zoom_window.winfo_height()
+                    if win_w > 1 and win_h > 1:
+                        zoom_disp = cv2.resize(zoom_crop, (win_w, win_h))
+                    else:
+                        zoom_disp = cv2.resize(zoom_crop, (400, int(400 * (zh/zw))))
+                        
+                    # --- APPLY VISUAL ENHANCEMENTS (Zoom Only) ---
+                    zoom_disp = self.apply_visual_enhancements(zoom_disp)
+                    # ---------------------------------------------
+                        
+                    z_img = Image.fromarray(cv2.cvtColor(zoom_disp, cv2.COLOR_BGR2RGB))
+                    z_imgtk = ImageTk.PhotoImage(image=z_img)
+                    self.after(0, lambda i=z_imgtk: self.lbl_zoom_view.configure(image=i) if self.lbl_zoom_view else None)
+                    self.zoom_ref = z_imgtk # Keep ref
+            except Exception as e:
+                pass
+
+    def apply_visual_enhancements(self, frame):
+        # Apply Brightness and Contrast ONLY for display
+        # alpha = contrast (1.0-3.0), beta = brightness (-100 to 100)
+        try:
+            alpha = self.contrast_var.get()
+            beta = self.brightness_var.get()
+            # Optimization: only apply if changed from defaults
+            if alpha == 1.0 and beta == 0:
+                return frame
+            return cv2.convertScaleAbs(frame, alpha=alpha, beta=beta)
+        except:
+            return frame
+
+    def reset_visuals(self):
+        self.brightness_var.set(0)
+        self.contrast_var.set(1.0)
+
+    def apply_visual_enhancements(self, frame):
+        # Apply Brightness and Contrast ONLY for display
+        # alpha = contrast (1.0-3.0), beta = brightness (-100 to 100)
+        try:
+            alpha = self.contrast_var.get()
+            beta = self.brightness_var.get()
+            # Optimization: only apply if changed from defaults
+            if alpha == 1.0 and beta == 0:
+                return frame
+            return cv2.convertScaleAbs(frame, alpha=alpha, beta=beta)
+        except:
+            return frame
+
+    def open_zoom_monitor(self):
+        if self.zoom_window is None or not self.zoom_window.winfo_exists():
+            self.zoom_window = tk.Toplevel(self)
+            self.zoom_window.title("Monitor de Zoom")
+            
+            # Calculate Aspect Ratio based on zoom_roi
+            w, h = 400, 400 # Default
+            if self.zoom_roi:
+                _, _, zw, zh = self.zoom_roi
+                if zw > 0 and zh > 0:
+                    aspect = zw / zh
+                    # Base width 400
+                    w = 400
+                    h = int(w / aspect)
+            
+            self.zoom_window.geometry(f"{w}x{h}")
+            self.lbl_zoom_view = tk.Label(self.zoom_window, bg="black")
+            self.lbl_zoom_view.pack(fill="both", expand=True)
+            
+            # Reset on close
+            def on_close():
+                self.zoom_window.destroy()
+                self.zoom_window = None
+                self.lbl_zoom_view = None
+            self.zoom_window.protocol("WM_DELETE_WINDOW", on_close)
 
     def toggle_login(self):
         if self.login_id == 0:
@@ -1086,8 +1324,11 @@ class FaceSearchApp(tk.Tk):
             _, buffer = cv2.imencode('.jpg', cv2.resize(frame, (320, 240)))
             thumb_blob = buffer.tobytes()
             
-            cursor.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, similitud, frame_captura, ruta_imagen_evidencia, hash_sha256) VALUES (?, ?, ?, ?, ?, ?)",
-                           (session_id, ts_str, float(similarity), thumb_blob, filepath, file_hash))
+            # Convert face_location tuple to string "top,right,bottom,left"
+            face_box_str = ",".join(map(str, face_location))
+            
+            cursor.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, similitud, frame_captura, ruta_imagen_evidencia, hash_sha256, face_box) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (session_id, ts_str, float(similarity), thumb_blob, filepath, file_hash, face_box_str))
             conn.commit()
             conn.close()
 
@@ -1235,6 +1476,7 @@ class FaceSearchApp(tk.Tk):
 
         frame_count = 0
         matches_found = 0
+        self.last_frame = None # Store last valid frame for pause updates
         
         # Process frames
         while self.is_searching and self.search_id == my_search_id:
@@ -1271,6 +1513,10 @@ class FaceSearchApp(tk.Tk):
                     self.step_once = False
                     # Proceed to read ONE frame
                 else:
+                    # If paused, try to update Zoom Monitor with last frame (in case user changes visual settings or opens zoom)
+                    if self.last_frame is not None:
+                         self.update_zoom_monitor(self.last_frame)
+                    
                     time.sleep(0.1)
                     continue
 
@@ -1289,10 +1535,30 @@ class FaceSearchApp(tk.Tk):
                 break
             
             frame_count += 1
+            self.last_frame = frame.copy() # Save for pause mode
             
             # Resize for speed
             scale_factor = 0.5
-            small_frame = cv2.resize(frame, (0, 0), fx=scale_factor, fy=scale_factor)
+            
+            # --- ROI LOGIC START ---
+            process_frame = frame
+            roi_offset_x = 0
+            roi_offset_y = 0
+            
+            if self.roi:
+                rx, ry, rw, rh = self.roi
+                # Ensure bounds
+                h, w = frame.shape[:2]
+                rx = max(0, rx); ry = max(0, ry)
+                rw = min(w - rx, rw); rh = min(h - ry, rh)
+                
+                if rw > 0 and rh > 0:
+                    process_frame = frame[ry:ry+rh, rx:rx+rw]
+                    roi_offset_x = rx
+                    roi_offset_y = ry
+            # -----------------------
+
+            small_frame = cv2.resize(process_frame, (0, 0), fx=scale_factor, fy=scale_factor)
             rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
             
             # Detect Faces
@@ -1302,11 +1568,17 @@ class FaceSearchApp(tk.Tk):
             match_found_in_frame = False
 
             for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
-                # Scale back up for display
-                disp_top = int(top / scale_factor)
-                disp_right = int(right / scale_factor)
-                disp_bottom = int(bottom / scale_factor)
-                disp_left = int(left / scale_factor)
+                # Scale back up for display RELATIVE TO PROCESS FRAME
+                rel_top = int(top / scale_factor)
+                rel_right = int(right / scale_factor)
+                rel_bottom = int(bottom / scale_factor)
+                rel_left = int(left / scale_factor)
+                
+                # Add ROI Offset to get GLOBAL coordinates (for drawing on original frame)
+                disp_top = rel_top + roi_offset_y
+                disp_right = rel_right + roi_offset_x
+                disp_bottom = rel_bottom + roi_offset_y
+                disp_left = rel_left + roi_offset_x
                 
                 name = "Desconocido"
                 color = (0, 255, 255) # Yellow
@@ -1426,6 +1698,14 @@ class FaceSearchApp(tk.Tk):
                             # winsound.MessageBeep()
                             pass
 
+            # --- DRAW ROI ON FRAME ---
+            if self.roi:
+                rx, ry, rw, rh = self.roi
+                # Draw "French Blue" Box (BGR: 187, 114, 0)
+                cv2.rectangle(frame, (rx, ry), (rx+rw, ry+rh), (187, 114, 0), 5)
+                cv2.putText(frame, "Zona Busqueda", (rx, ry-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (187, 114, 0), 2)
+            # -------------------------
+
             # Update Video Preview
             try:
                 # Maintain aspect ratio
@@ -1441,12 +1721,21 @@ class FaceSearchApp(tk.Tk):
                     new_w = int(target_h * aspect_ratio)
                     
                 display_frame = cv2.resize(frame, (new_w, new_h))
+                
+                # --- APPLY VISUAL ENHANCEMENTS (Display Only) ---
+                display_frame = self.apply_visual_enhancements(display_frame)
+                # ------------------------------------------------
+                
                 img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
                 imgtk = ImageTk.PhotoImage(image=img)
                 self.after(0, lambda: self._update_video_label(imgtk))
                 self.video_img_ref = imgtk 
             except Exception as e:
                 pass
+            
+            # --- UPDATE ZOOM MONITOR ---
+            self.update_zoom_monitor(frame)
+            # ---------------------------
             
             # Update Progress & Time
             current_sec = frame_count / fps if fps > 0 else 0
@@ -1564,6 +1853,16 @@ class FaceSearchApp(tk.Tk):
         self.tree_matches.column("Archivo", width=200)
         self.tree_matches.column("Ubicación", width=150)
         self.tree_matches.column("Integridad", width=100)
+        
+
+        
+        self.tree_matches.column("Time", width=80)
+        self.tree_matches.column("Similitud", width=80)
+        self.tree_matches.column("Archivo", width=200)
+        self.tree_matches.column("Ubicación", width=150)
+        self.tree_matches.column("Integridad", width=100)
+        
+        self.tree_matches.bind("<Double-1>", self.on_match_double_click)
         
         hist_split.add(self.tree_matches)
         
@@ -2013,6 +2312,81 @@ class FaceSearchApp(tk.Tk):
             
         except Exception as e:
             messagebox.showerror("Error", f"Error generando reporte: {e}")
+
+    def on_match_double_click(self, event):
+        selected = self.tree_matches.selection()
+        if not selected: return
+        
+        match_id = selected[0]
+        
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            cursor = conn.cursor()
+            cursor.execute("SELECT ruta_imagen_evidencia, face_box FROM coincidencias WHERE id=?", (match_id,))
+            result = cursor.fetchone()
+            conn.close()
+            
+            if result:
+                full_path, face_box_str = result
+                
+                if not full_path or not os.path.exists(full_path):
+                    messagebox.showerror("Error", "No se encuentra la imagen de evidencia.")
+                    return
+
+                # Show popup with images
+                top = tk.Toplevel(self)
+                top.title("Detalle de Coincidencia")
+                top.geometry("800x600")
+                top.configure(bg="#2c3e50")
+                
+                # Load Images
+                try:
+                    # Full Frame
+                    img_full = Image.open(full_path)
+                    img_full.thumbnail((500, 400))
+                    tk_full = ImageTk.PhotoImage(img_full)
+                    
+                    lbl_full = tk.Label(top, image=tk_full, bg="#2c3e50")
+                    lbl_full.image = tk_full
+                    lbl_full.pack(side="left", padx=10, pady=10)
+                    
+                    # Crop Face
+                    tk_crop = None
+                    if face_box_str:
+                        try:
+                            # Parse "top,right,bottom,left"
+                            top_y, right, bottom, left = map(int, face_box_str.split(','))
+                            
+                            # Reload full image for cropping (thumbnail modifies in place or returns copy? thumbnail modifies in place usually, so reload)
+                            img_for_crop = Image.open(full_path)
+                            
+                            # Ensure bounds
+                            w, h = img_for_crop.size
+                            top_y = max(0, top_y); left = max(0, left)
+                            bottom = min(h, bottom); right = min(w, right)
+                            
+                            face_crop = img_for_crop.crop((left, top_y, right, bottom))
+                            face_crop.thumbnail((200, 200))
+                            tk_crop = ImageTk.PhotoImage(face_crop)
+                            
+                        except Exception as e:
+                            print(f"Error cropping face from box {face_box_str}: {e}")
+                    
+                    # If no crop (old record) or error, maybe show placeholder or nothing
+                    if tk_crop:
+                        lbl_crop = tk.Label(top, image=tk_crop, bg="#2c3e50")
+                        lbl_crop.image = tk_crop
+                        lbl_crop.pack(side="right", padx=10, pady=10)
+                        tk.Label(top, text="Rostro (Detalle)", bg="#2c3e50", fg="white").place(x=550, y=10)
+                    else:
+                        tk.Label(top, text="Sin recorte disponible", bg="#2c3e50", fg="gray").pack(side="right", padx=10)
+
+                    tk.Label(top, text="Full Frame (Contexto)", bg="#2c3e50", fg="white").place(x=10, y=10)
+                    
+                except Exception as e:
+                    messagebox.showerror("Error", f"No se pudieron cargar las imágenes: {e}")
+        except Exception as e:
+            print(f"Error in on_match_double_click: {e}")
 
     def open_add_person_modal(self):
         AddPersonModal(self)
