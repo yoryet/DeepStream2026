@@ -1238,16 +1238,19 @@ class FaceSearchApp(tk.Tk):
             return 0
 
     def _update_video_label(self, img):
+        if not self.winfo_exists(): return
         self.video_label.config(image=img)
         self.video_label.image = img
 
     def _update_time_ui(self, current_sec, time_str):
+        if not self.winfo_exists(): return
         self.time_slider.set(current_sec)
         self.lbl_current_time.config(text=time_str)
 
 
 
     def update_match_preview(self, img_tk, timestamp):
+        if not self.winfo_exists(): return
         self.lbl_match_img.configure(image=img_tk, text="")
         self.lbl_match_img.image = img_tk # Keep ref
         self.lbl_match_info.configure(text=f"Detectado en: {timestamp}")
@@ -1295,6 +1298,7 @@ class FaceSearchApp(tk.Tk):
         self.after(0, self.reset_ui_after_search)
 
     def reset_ui_after_search(self):
+        if not self.winfo_exists(): return
         self.search_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
         
@@ -2628,16 +2632,19 @@ class AddPersonModal(tk.Toplevel):
             self.after(0, lambda: messagebox.showerror("Error", f"Error procesando imagen: {e}"))
 
     def _update_original_preview(self, pil_img):
+        if not self.winfo_exists(): return
         # Create PhotoImage HERE (Main Thread)
         self.tk_orig = ImageTk.PhotoImage(pil_img)
         self.lbl_original.config(image=self.tk_orig, text="")
 
     def _update_landmark_preview(self, pil_img):
+        if not self.winfo_exists(): return
         # Create PhotoImage HERE (Main Thread)
         self.tk_landmarks = ImageTk.PhotoImage(pil_img)
         self.lbl_landmarks.config(image=self.tk_landmarks, text="")
 
     def _update_age_ui(self, age):
+        if not self.winfo_exists(): return
         self.var_age.set(age)
         self.lbl_age_hint.config(text=f"(Detectado: {age})")
 
@@ -3251,3 +3258,4 @@ if __name__ == "__main__":
     app = FaceSearchApp()
     app.protocol("WM_DELETE_WINDOW", app.on_closing)
     app.mainloop()
+ 
