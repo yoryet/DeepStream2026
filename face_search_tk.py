@@ -348,13 +348,415 @@ class FaceSearchApp(tk.Tk):
 
 
         self.notebook.add(self.tab_search, text="Búsqueda")
+        
+        self.tab_analysis = tk.Frame(self.notebook, bg="#2c3e50")
+        self.notebook.add(self.tab_analysis, text="Análisis de Video") # New Tab
+
         self.notebook.add(self.tab_db, text="Base de Datos")
 
         # --- New Tracking Tab (Modular) ---
         self.tracking_tab = gui_tracking.TrackingTab(self.notebook)
 
         self.setup_search_tab()
+        self.setup_analysis_tab() # Init New Tab
         self.setup_db_tab()
+
+    def setup_analysis_tab(self):
+        """Builds the UI for the Video Ingestion / Smart Scan Tab."""
+        # Main Container
+        main_tab = self.tab_analysis
+        
+        # --- Top: Controls & Parameters ---
+        controls_frame = tk.LabelFrame(main_tab, text="Configuración del Escaneo", bg="#2c3e50", fg="white")
+        controls_frame.pack(fill="x", padx=10, pady=10)
+        
+        # File Selection
+        tk.Label(controls_frame, text="Archivo de Video:", bg="#2c3e50", fg="white").grid(row=0, column=0, padx=5, pady=5, sticky="e")
+        self.anl_video_path_var = tk.StringVar()
+        self.ent_anl_video = tk.Entry(controls_frame, textvariable=self.anl_video_path_var, width=50)
+        self.ent_anl_video.grid(row=0, column=1, padx=5, pady=5, columnspan=2)
+        tk.Button(controls_frame, text="Examinar...", command=self.browse_analysis_video, bg="#3498db", fg="white").grid(row=0, column=3, padx=5, pady=5)
+        
+        # Parameters
+        tk.Label(controls_frame, text="Sensibilidad Agrupamiento:", bg="#2c3e50", fg="white").grid(row=1, column=0, padx=5, pady=5, sticky="e")
+        self.anl_grouping_threshold = tk.DoubleVar(value=0.6)
+        tk.Scale(controls_frame, from_=0.3, to=0.8, resolution=0.05, orient="horizontal", variable=self.anl_grouping_threshold, 
+                 bg="#2c3e50", fg="white", highlightthickness=0).grid(row=1, column=1, sticky="ew", padx=5)
+        
+        tk.Label(controls_frame, text="Calidad Mínima:", bg="#2c3e50", fg="white").grid(row=1, column=2, padx=5, pady=5, sticky="e")
+        self.anl_min_quality = tk.IntVar(value=100) # Variance threshold
+        tk.Scale(controls_frame, from_=0, to=500, orient="horizontal", variable=self.anl_min_quality, 
+                 bg="#2c3e50", fg="white", highlightthickness=0, label="Desenfoque").grid(row=1, column=3, sticky="ew", padx=5)
+
+        # Actions
+        self.btn_start_scan = tk.Button(controls_frame, text="▶ INICIAR ESCANEO", command=self.start_video_scan, 
+                                        bg="#27ae60", fg="white", font=("Arial", 11, "bold"), width=20)
+        self.btn_start_scan.grid(row=2, column=0, columnspan=4, pady=10)
+        
+        # Progress Bar
+        self.anl_progress = ttk.Progressbar(controls_frame, orient="horizontal", length=100, mode="determinate")
+        self.anl_progress.grid(row=3, column=0, columnspan=4, sticky="ew", padx=10, pady=5)
+        
+        self.lbl_anl_status = tk.Label(controls_frame, text="Listo para escanear.", bg="#2c3e50", fg="#bdc3c7")
+        self.lbl_anl_status.grid(row=4, column=0, columnspan=4)
+        
+        # --- Bottom: Results Gallery ---
+        results_frame = tk.LabelFrame(main_tab, text="Personas Detectadas (Galería)", bg="#2c3e50", fg="white")
+        results_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        
+        # Canvas + Scrollbar for Gallery
+        self.anl_canvas = tk.Canvas(results_frame, bg="#34495e", highlightthickness=0)
+        self.anl_scrollbar = ttk.Scrollbar(results_frame, orient="vertical", command=self.anl_canvas.yview)
+        
+        self.anl_gallery_content = tk.Frame(self.anl_canvas, bg="#34495e")
+        self.anl_gallery_window = self.anl_canvas.create_window((0, 0), window=self.anl_gallery_content, anchor="nw")
+        
+        self.anl_canvas.configure(yscrollcommand=self.anl_scrollbar.set)
+        
+        self.anl_canvas.pack(side="left", fill="both", expand=True)
+        self.anl_scrollbar.pack(side="right", fill="y")
+        
+        self.anl_gallery_content.bind("<Configure>", lambda e: self.anl_canvas.configure(scrollregion=self.anl_canvas.bbox("all")))
+
+    def browse_analysis_video(self):
+        filename = filedialog.askopenfilename(title="Seleccionar Video para Análisis", filetypes=[("Archivos de Video", "*.mp4 *.avi *.mkv *.mov *.dav"), ("Todos los archivos", "*.*")])
+        if filename:
+            self.anl_video_path_var.set(filename)
+
+    def start_video_scan(self):
+        video_path = self.anl_video_path_var.get()
+        if not video_path or not os.path.exists(video_path):
+            messagebox.showerror("Error", "Seleccione un archivo de video válido.")
+            return
+            
+        # Disable Button
+        self.btn_start_scan.config(state="disabled", text="Escaneando...")
+        self.anl_progress['value'] = 0
+        
+        # Clear Gallery
+        for widget in self.anl_gallery_content.winfo_children():
+            widget.destroy()
+        
+        # Start Thread
+        threading.Thread(target=self._scan_process, args=(video_path,), daemon=True).start()
+
+    def _scan_process(self, video_path):
+        """
+        Background process to scan the video, clustering faces and finding the 'best' shots.
+        """
+        self.after(0, lambda: self.lbl_anl_status.config(text="Iniciando motor de detección... (Esto puede tardar)"))
+        
+        try:
+            # 1. Initialize Capture
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                raise Exception("No se pudo abrir el video.")
+                
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            
+            # Parameters from UI
+            threshold = self.anl_grouping_threshold.get() # e.g., 0.6 (Lower is stricter for dlib?? No, dlib distance: lower is closer. 0.6 is typical threshold)
+            # Actually for face_recognition: 0.6 is default. Lower means stricter.
+            # Using 1-sim where sim is 0..1? 
+            # Dlib returns distance. dist < 0.6 is match.
+            
+            min_quality_score = self.anl_min_quality.get() # Laplacian Variance
+            
+            # --- CLUSTERING DATA STRUCTURE ---
+            # List of clusters. Each cluster:
+            #   "id": uuid,
+            #   "encodings": [list of encodings to average? OR just use the centroid? For simple logic: keep list],
+            #   "best_image": { "score": float, "frame": np.array, "encoding": np.array },
+            #   "candidates": [ { "score": float, "frame": np.array }, ... ], # Top N candidates
+            #   "count": int,
+            #   "timestamps": []
+            # }
+            clusters = []
+            
+            frame_count = 0
+            processed_count = 0
+            
+            # Process every Nth frame for speed
+            mod_frame = 5 
+            
+            self.after(0, lambda: self.lbl_anl_status.config(text="Escaneando y analizando rostros..."))
+
+            while True:
+                ret, frame = cap.read()
+                if not ret: break
+                
+                frame_count += 1
+                if frame_count % mod_frame != 0: continue
+                
+                # --- PROCESSING ---
+                small_frame = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5)
+                rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+                
+                # Detect
+                face_locations = face_recognition.face_locations(rgb_small)
+                if not face_locations:
+                    processed_count += 1
+                    # Progress update
+                    prog = (frame_count / total_frames) * 100
+                    if processed_count % 10 == 0:
+                        self.after(0, lambda v=prog: self.anl_progress.configure(value=v))
+                    continue
+                
+                # Encode
+                face_encodings = face_recognition.face_encodings(rgb_small, face_locations)
+                
+                for (top, right, bottom, left), encoding in zip(face_locations, face_encodings):
+                    # 1. Quality Check
+                    # Scale coords back to original
+                    multiplier = 2 # because fx=0.5
+                    orig_top, orig_right, orig_bottom, orig_left = top*2, right*2, bottom*2, left*2
+                    
+                    # Ensure bounds
+                    h, w = frame.shape[:2]
+                    orig_top = max(0, orig_top); orig_left = max(0, orig_left)
+                    orig_bottom = min(h, orig_bottom); orig_right = min(w, orig_right)
+                    
+                    face_crop = frame[orig_top:orig_bottom, orig_left:orig_right]
+                    if face_crop.size == 0: continue
+                    
+                    # Score calculation
+                    # a. Resolution Score (width * height)
+                    res_score = (orig_right - orig_left) * (orig_bottom - orig_top)
+                    
+                    # b. Blurriness Score (Laplacian)
+                    gray_crop = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
+                    blur_score = cv2.Laplacian(gray_crop, cv2.CV_64F).var()
+                    
+                    # Filter by blur
+                    if blur_score < min_quality_score: 
+                        continue # Too blurry
+                    
+                    # Combined Score (Normalization roughly: Res > 100x100=10000, Blur > 100)
+                    # Let's prioritize Blur for "Sharpness" and Size for "Detail"
+                    quality_score = blur_score * np.log(res_score + 1)
+                    
+                    # 2. Clustering / Matching
+                    match_found = False
+                    
+                    # Compare with existing cluster representatives
+                    if clusters:
+                        # Get list of encodings from clusters (using their 'best' encoding for now, or average)
+                        known_encodings = [c["best_image"]["encoding"] for c in clusters]
+                        matches = face_recognition.compare_faces(known_encodings, encoding, tolerance=threshold)
+                        distances = face_recognition.face_distance(known_encodings, encoding)
+                        
+                        if True in matches:
+                            # Find best match
+                            best_match_idx = np.argmin(distances)
+                            if distances[best_match_idx] <= threshold:
+                                match_found = True
+                                cluster = clusters[best_match_idx]
+                                cluster["count"] += 1
+                                cluster["timestamps"].append(frame_count / fps)
+                                
+                                # Check if this new face is "Better" than the stored best
+                                if quality_score > cluster["best_image"]["score"]:
+                                    # Update best image
+                                    cluster["best_image"] = {
+                                        "score": quality_score,
+                                        "frame": face_crop.copy(),
+                                        "encoding": encoding
+                                    }
+                                
+                                # Add to candidates (Maintain Top 20)
+                                cluster["candidates"].append({
+                                    "score": quality_score,
+                                    "frame": face_crop.copy()
+                                })
+                                # Sort and trim
+                                cluster["candidates"].sort(key=lambda x: x["score"], reverse=True)
+                                if len(cluster["candidates"]) > 20:
+                                    cluster["candidates"] = cluster["candidates"][:20]
+
+                    
+                    if not match_found:
+                        # Create new cluster
+                        clusters.append({
+                            "id": str(uuid.uuid4()),
+                            "best_image": {
+                                "score": quality_score,
+                                "frame": face_crop.copy(),
+                                "encoding": encoding
+                            },
+                            "candidates": [{
+                                "score": quality_score,
+                                "frame": face_crop.copy()
+                            }],
+                            "count": 1,
+                            "timestamps": [frame_count / fps]
+                        })
+                
+                # UI Update (Progress)
+                processed_count += 1
+                prog = (frame_count / total_frames) * 100
+                if processed_count % 10 == 0:
+                    self.after(0, lambda v=prog: self.anl_progress.configure(value=v))
+
+            cap.release()
+            
+            # --- FINISHED PROCESSING ---
+            self.after(0, lambda: self.lbl_anl_status.config(text=f"Análisis completado. Encontrados {len(clusters)} perfiles únicos."))
+            self.after(0, lambda: self.anl_progress.configure(value=100))
+            self.after(0, lambda: self.btn_start_scan.config(state="normal", text="▶ INICIAR ESCANEO"))
+
+            # --- DISPLAY RESULTS ---
+            # Filter Noise (e.g., clusters with < 3 detections)
+            valid_clusters = [c for c in clusters if c["count"] >= 3]
+            # Sort by count (most frequent people first)
+            valid_clusters.sort(key=lambda x: x["count"], reverse=True)
+            
+            self.after(0, lambda: self._display_analysis_results(valid_clusters))
+
+        except Exception as e:
+            self.after(0, lambda: messagebox.showerror("Error", f"Fallo en escaneo: {e}"))
+            self.after(0, lambda: self.btn_start_scan.config(state="normal", text="▶ INICIAR ESCANEO"))
+
+    def _display_analysis_results(self, clusters):
+        # Clear
+        for widget in self.anl_gallery_content.winfo_children():
+            widget.destroy()
+            
+        if not clusters:
+            tk.Label(self.anl_gallery_content, text="No se encontraron rostros consistentes.", bg="#34495e", fg="white").pack(pady=20)
+            return
+            
+        # Grid Layout Params
+        cols = 4
+        
+        self.anl_images_ref = [] # Keep refs
+        
+        for i, cluster in enumerate(clusters):
+            row = i // cols
+            col = i % cols
+            
+            # Frame for this Person
+            p_frame = tk.Frame(self.anl_gallery_content, bg="#2c3e50", bd=2, relief="groove")
+            p_frame.grid(row=row, column=col, padx=10, pady=10)
+            
+            # Display Image
+            cv_img = cluster["best_image"]["frame"]
+            # Resize for thumbnail
+            cv_thumb = cv2.resize(cv_img, (120, 120))
+            orig_thumb = Image.fromarray(cv2.cvtColor(cv_thumb, cv2.COLOR_BGR2RGB))
+            tk_thumb = ImageTk.PhotoImage(orig_thumb)
+            self.anl_images_ref.append(tk_thumb)
+            
+            lbl_img = tk.Label(p_frame, image=tk_thumb, bg="black")
+            lbl_img.pack(padx=5, pady=5)
+            
+            # Info
+            tk.Label(p_frame, text=f"Detecciones: {cluster['count']}", bg="#2c3e50", fg="#bdc3c7", font=("Arial", 8)).pack()
+            
+            # Duration/Timestamp info (e.g. First seen)
+            first_seen = str(timedelta(seconds=int(cluster['timestamps'][0])))
+            tk.Label(p_frame, text=f"Inicio: {first_seen}", bg="#2c3e50", fg="#95a5a6", font=("Arial", 8)).pack()
+            
+            # Save Button (Default Action: Save Best)
+            # Actually, user requested manual selection.
+            # Let's change the Button to "Ver / Guardar" which opens selection.
+            tk.Button(p_frame, text="Ver Imagenes / Guardar",
+                      command=lambda c=cluster: self.open_candidate_selection(c),
+                      bg="#2980b9", fg="white", font=("Arial", 8, "bold")).pack(pady=5, fill="x", padx=5)
+
+            # Bind double click on image too
+            lbl_img.bind("<Double-Button-1>", lambda e, c=cluster: self.open_candidate_selection(c))
+
+    def open_candidate_selection(self, cluster):
+        """Opens a window to view all candidate images for a cluster and select one."""
+        sel_win = tk.Toplevel(self)
+        sel_win.title(f"Seleccionar Mejor Imagen (Total: {len(cluster['candidates'])})")
+        sel_win.geometry("900x600")
+        sel_win.config(bg="#2c3e50")
+        
+        # Heading
+        tk.Label(sel_win, text="Seleccione la imagen más clara para el registro:", bg="#2c3e50", fg="white", font=("Arial", 12)).pack(pady=10)
+        
+        # Scrollable Canvas for Grid
+        canvas = tk.Canvas(sel_win, bg="#34495e", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(sel_win, orient="vertical", command=canvas.yview)
+        
+        content = tk.Frame(canvas, bg="#34495e")
+        canvas.create_window((0, 0), window=content, anchor="nw")
+        
+        canvas.configure(yscrollcommand=scrollbar.set)
+        
+        canvas.pack(side="left", fill="both", expand=True, padx=10, pady=10)
+        scrollbar.pack(side="right", fill="y")
+        
+        content.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        
+        # self.candidate_refs = [] # Keep refs to prevent GC
+        # Actually, we need to be careful with GC. Let's bind refs to the window object.
+        sel_win.image_refs = []
+        
+        cols = 5
+        can_list = cluster["candidates"]
+        
+        for i, cand in enumerate(can_list):
+            row = i // cols
+            col = i % cols
+            
+            # Frame
+            c_frame = tk.Frame(content, bg="#2c3e50", bd=2, relief="groove")
+            c_frame.grid(row=row, column=col, padx=5, pady=5)
+            
+            # Image
+            cv_img = cand["frame"]
+            cv_thumb = cv2.resize(cv_img, (100, 100))
+            pil_img = Image.fromarray(cv2.cvtColor(cv_thumb, cv2.COLOR_BGR2RGB))
+            tk_img = ImageTk.PhotoImage(pil_img)
+            sel_win.image_refs.append(tk_img)
+            
+            lbl = tk.Label(c_frame, image=tk_img, bg="black", cursor="hand2")
+            lbl.pack()
+            
+            # Score
+            score_txt = f"Calidad: {int(cand['score'])}"
+            tk.Label(c_frame, text=score_txt, bg="#2c3e50", fg="#bdc3c7", font=("Arial", 7)).pack()
+            
+            # Bind Click
+            lbl.bind("<Button-1>", lambda e, cur_cand=cand: self._select_candidate_and_save(cur_cand, cluster, sel_win))
+
+    def _select_candidate_and_save(self, candidate, cluster, window):
+        """Confirms selection and opens Add Person modal."""
+        window.destroy()
+        # Create a temp 'best_image' structure just for the saver, or just pass the candidate
+        # The save function expects a structure resembling what we had or just use the candidate frame directly.
+        # Reuse save logic.
+        
+        # Create a dummy cluster object with the SELECTED image as the 'best_image'
+        # so we can reuse `save_scanned_person` logic without changing it too much
+        # OR just extract the logic.
+        
+        try:
+            scan_dir = os.path.join(os.getcwd(), "scans")
+            if not os.path.exists(scan_dir):
+                os.makedirs(scan_dir)
+                
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"scan_{cluster['id']}_{timestamp}_selected.jpg"
+            filepath = os.path.join(scan_dir, filename)
+            
+            cv2.imwrite(filepath, candidate["frame"])
+            
+            # Open Modal
+            AddPersonModal(self, image_path=filepath)
+            
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo guardar la selección: {e}")
+
+    def save_scanned_person(self, cluster):
+        # This is strictly the 'auto' save or fallback. 
+        # Since we changed the button to open selection, this might be untriggered now
+        # unless we want an 'Auto Save Best' button too.
+        # Leaving it for compatibility or direct calling.
+        self.open_candidate_selection(cluster)
         # self.setup_tracking_tab() # Removed inline method
 
 
@@ -1105,22 +1507,7 @@ class FaceSearchApp(tk.Tk):
         except:
             return frame
 
-    def reset_visuals(self):
-        self.brightness_var.set(0)
-        self.contrast_var.set(1.0)
 
-    def apply_visual_enhancements(self, frame):
-        # Apply Brightness and Contrast ONLY for display
-        # alpha = contrast (1.0-3.0), beta = brightness (-100 to 100)
-        try:
-            alpha = self.contrast_var.get()
-            beta = self.brightness_var.get()
-            # Optimization: only apply if changed from defaults
-            if alpha == 1.0 and beta == 0:
-                return frame
-            return cv2.convertScaleAbs(frame, alpha=alpha, beta=beta)
-        except:
-            return frame
 
     def open_zoom_monitor(self):
         if self.zoom_window is None or not self.zoom_window.winfo_exists():
