@@ -262,6 +262,10 @@ def init_db():
     if 'face_box' not in columns:
         print("Migrating DB: Adding 'face_box' column...")
         cursor.execute("ALTER TABLE coincidencias ADD COLUMN face_box TEXT")
+
+    if 'nombre_persona_detectada' not in columns:
+        print("Migrating DB: Adding 'nombre_persona_detectada' column...")
+        cursor.execute("ALTER TABLE coincidencias ADD COLUMN nombre_persona_detectada TEXT")
         
     # Check if table rostros_desconocidos exists (it might not if DB is old but init_db ran partially)
     # The CREATE TABLE IF NOT EXISTS above handles creation, but we don't need migration logic for it 
@@ -297,6 +301,7 @@ class FaceSearchApp(tk.Tk):
         self.seek_request = None # None or frame_number
         self.search_id = None # Unique ID for current search thread
         self.ref_encoding = None # Initialize ref_encoding
+        self.selected_video_paths = [] # Store list of selected video files
 
         self.create_menu()
         self.create_widgets()
@@ -716,9 +721,13 @@ class FaceSearchApp(tk.Tk):
 
 
     def browse_video(self):
-        filename = filedialog.askopenfilename(filetypes=[("Archivos de Video", "*.mp4 *.avi *.mkv *.dav *.mov")])
-        if filename:
-            self.video_path_var.set(filename)
+        filenames = filedialog.askopenfilenames(filetypes=[("Archivos de Video", "*.mp4 *.avi *.mkv *.dav *.mov")])
+        if filenames:
+            self.selected_video_paths = list(filenames)
+            if len(filenames) == 1:
+                self.video_path_var.set(filenames[0])
+            else:
+                self.video_path_var.set(f"{len(filenames)} archivos seleccionados")
 
     def set_status(self, text, color):
         self.status_lbl.config(text=text, fg=color)
@@ -796,6 +805,9 @@ class FaceSearchApp(tk.Tk):
 
     def select_roi(self):
         video_path = self.video_path_var.get()
+        # Handle multiple files: use the first one
+        if hasattr(self, "selected_video_paths") and self.selected_video_paths and "archivos seleccionados" in video_path:
+             video_path = self.selected_video_paths[0]
         if not os.path.exists(video_path):
             messagebox.showerror("Error", "Seleccione un video válido primero.")
             return
@@ -842,14 +854,13 @@ class FaceSearchApp(tk.Tk):
         tk.Button(btn_frame, text="Limpiar / Toda la Pantalla", command=self.clear_roi, bg="#e74c3c", fg="white").pack(side="left", padx=5)
 
         # Mouse Events
-        # Mouse Events
         # Store Aspect Ratio
         self.video_aspect_ratio = w / h
         
-        # Bind Handlers (Re-using the Zoom logic for fixed aspect ratio)
+        # Bind Handlers (Standard Rect)
         self.roi_canvas.bind("<Button-1>", self.start_rect)
-        self.roi_canvas.bind("<B1-Motion>", self.draw_rect_zoom)
-        self.roi_canvas.bind("<ButtonRelease-1>", self.end_rect_zoom)
+        self.roi_canvas.bind("<B1-Motion>", self.draw_rect)
+        self.roi_canvas.bind("<ButtonRelease-1>", self.end_rect)
         
         self.rect_start = None
         self.rect_id = None
@@ -911,6 +922,9 @@ class FaceSearchApp(tk.Tk):
     def select_zoom_roi(self):
         # Re-use the ROI selection logic but for Zoom
         video_path = self.video_path_var.get()
+        # Handle multiple files: use the first one
+        if hasattr(self, "selected_video_paths") and self.selected_video_paths and "archivos seleccionados" in video_path:
+             video_path = self.selected_video_paths[0]
         if not os.path.exists(video_path):
             messagebox.showerror("Error", "Seleccione un video válido primero.")
             return
@@ -1210,8 +1224,16 @@ class FaceSearchApp(tk.Tk):
             threading.Thread(target=self._search_thread, args=(img_path, start_t, end_t, self.search_id)).start()
         
         elif mode == "local":
-            video_path = self.video_path_var.get()
-            if not os.path.exists(video_path):
+            video_input = self.video_path_var.get()
+            video_paths = []
+            
+            if hasattr(self, "selected_video_paths") and self.selected_video_paths and "archivos seleccionados" in video_input:
+                video_paths = self.selected_video_paths
+            else:
+                if video_input:
+                    video_paths = [video_input]
+            
+            if not video_paths or not os.path.exists(video_paths[0]):
                 messagebox.showerror("Error", "Archivo de video no encontrado.")
                 return
             
@@ -1220,7 +1242,7 @@ class FaceSearchApp(tk.Tk):
             self.search_id = uuid.uuid4() # Generate new ID
             self.search_btn.config(state="disabled")
             self.stop_btn.config(state="normal")
-            threading.Thread(target=self._search_local_thread, args=(img_path, video_path, search_type, self.search_id)).start()
+            threading.Thread(target=self._search_local_thread, args=(img_path, video_paths, search_type, self.search_id)).start()
 
     def parse_seconds(self, time_str):
         if not time_str: return 0
@@ -1307,7 +1329,7 @@ class FaceSearchApp(tk.Tk):
             self.ent_img_path.config(state="normal")
             self.btn_browse_img.config(state="normal")
 
-    def save_match(self, session_id, session_dir, frame, face_location, timestamp, similarity):
+    def save_match(self, session_id, session_dir, frame, face_location, timestamp, similarity, person_name=None):
         try:
             top, right, bottom, left = face_location
             ts_str = str(timedelta(seconds=int(timestamp)))
@@ -1331,8 +1353,8 @@ class FaceSearchApp(tk.Tk):
             # Convert face_location tuple to string "top,right,bottom,left"
             face_box_str = ",".join(map(str, face_location))
             
-            cursor.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, similitud, frame_captura, ruta_imagen_evidencia, hash_sha256, face_box) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (session_id, ts_str, float(similarity), thumb_blob, filepath, file_hash, face_box_str))
+            cursor.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, similitud, frame_captura, ruta_imagen_evidencia, hash_sha256, face_box, nombre_persona_detectada) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (session_id, ts_str, float(similarity), thumb_blob, filepath, file_hash, face_box_str, person_name))
             conn.commit()
             conn.close()
 
@@ -1390,7 +1412,7 @@ class FaceSearchApp(tk.Tk):
         except Exception as e:
             print(f"Seek error: {e}")
 
-    def _search_local_thread(self, img_path, video_path, search_mode, my_search_id):
+    def _search_local_thread(self, img_path, video_paths, search_mode, my_search_id):
         self.log("Iniciando búsqueda en video local...")
         
         # ... (rest of init code) ...
@@ -1444,8 +1466,14 @@ class FaceSearchApp(tk.Tk):
             conn = sqlite3.connect(DB_PATH)
             cursor = conn.cursor()
             start_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            # Create a summary of video paths for the DB
+            if len(video_paths) == 1:
+                video_summary = video_paths[0]
+            else:
+                video_summary = f"Lote de {len(video_paths)} videos: {os.path.basename(video_paths[0])}..."
+                
             cursor.execute("INSERT INTO sesiones_busqueda (fecha_inicio, tipo, objetivo, configuracion) VALUES (?, ?, ?, ?)",
-                           (start_time, "VIDEO_LOCAL", video_path, "Default"))
+                           (start_time, "VIDEO_LOCAL", video_summary, "Default"))
             session_id = cursor.lastrowid
             conn.commit()
             
@@ -1458,303 +1486,308 @@ class FaceSearchApp(tk.Tk):
         finally:
             if conn: conn.close()
 
-        cap = cv2.VideoCapture(video_path)
-        if not cap.isOpened():
-            self.log("Error al abrir el video.")
-            self.search_btn.config(state="normal")
-            self.stop_btn.config(state="disabled")
-            return
-
-        fps = cap.get(cv2.CAP_PROP_FPS)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        duration_sec = total_frames / fps if fps > 0 else 0
-        
-        # Parse DAV filename for absolute time
-        dav_start_dt, dav_end_dt = self.parse_dav_filename(video_path)
-        if dav_start_dt:
-            self.log(f"Video DAV detectado. Inicio: {dav_start_dt}")
-        
-        # Update Slider Range & Total Time Label
-        self.time_slider.config(to=duration_sec)
-        self.lbl_total_time.config(text=str(timedelta(seconds=int(duration_sec))))
-
-        frame_count = 0
         matches_found = 0
-        self.last_frame = None # Store last valid frame for pause updates
-        
-        # Process frames
-        while self.is_searching and self.search_id == my_search_id:
-            # --- Playback Control Logic ---
-            
-            # 1. Handle Seek
-            if self.seek_request is not None:
-                target_sec = self.seek_request
-                target_frame = int(target_sec * fps)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
-                frame_count = target_frame
-                self.seek_request = None
-                # If paused, read one frame to update view then stay paused
-                if self.paused:
-                    ret, frame = cap.read()
-                    if ret:
-                        # Update view logic (simplified copy from below)
-                        try:
-                            h, w = frame.shape[:2]
-                            aspect_ratio = w / h
-                            target_w, target_h = 320, 240
-                            if w > h: new_w = target_w; new_h = int(target_w / aspect_ratio)
-                            else: new_h = target_h; new_w = int(target_h * aspect_ratio)
-                            display_frame = cv2.resize(frame, (new_w, new_h))
-                            img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
-                            imgtk = ImageTk.PhotoImage(image=img)
-                            self.after(0, lambda: self._update_video_label(imgtk))
-                        except: pass
-                    continue
-
-            # 2. Handle Pause
-            if self.paused:
-                if self.step_once:
-                    self.step_once = False
-                    # Proceed to read ONE frame
-                else:
-                    # If paused, try to update Zoom Monitor with last frame (in case user changes visual settings or opens zoom)
-                    if self.last_frame is not None:
-                         self.update_zoom_monitor(self.last_frame)
-                    
-                    time.sleep(0.1)
-                    continue
-
-            # 3. Handle Speed (Skip frames)
-            # If speed > 1.0, we skip frames. 
-            # E.g., 2x -> read 2, process last. 4x -> read 4, process last.
-            # Simple implementation: Loop skip
-            skip_count = int(self.playback_speed) - 1
-            for _ in range(skip_count):
-                cap.read() # Discard
-                frame_count += 1
-            
-            # Read the actual frame to process
-            ret, frame = cap.read()
-            if not ret:
+        # --- ITERATE OVER VIDEOS ---
+        for v_idx, video_path in enumerate(video_paths):
+            if not self.is_searching or self.search_id != my_search_id:
                 break
-            
-            frame_count += 1
-            self.last_frame = frame.copy() # Save for pause mode
-            
-            # Resize for speed
-            scale_factor = 0.5
-            
-            # --- ROI LOGIC START ---
-            process_frame = frame
-            roi_offset_x = 0
-            roi_offset_y = 0
-            
-            if self.roi:
-                rx, ry, rw, rh = self.roi
-                # Ensure bounds
-                h, w = frame.shape[:2]
-                rx = max(0, rx); ry = max(0, ry)
-                rw = min(w - rx, rw); rh = min(h - ry, rh)
                 
-                if rw > 0 and rh > 0:
-                    process_frame = frame[ry:ry+rh, rx:rx+rw]
-                    roi_offset_x = rx
-                    roi_offset_y = ry
-            # -----------------------
+            self.log(f"--- Procesando Video {v_idx+1}/{len(video_paths)}: {os.path.basename(video_path)} ---")
 
-            small_frame = cv2.resize(process_frame, (0, 0), fx=scale_factor, fy=scale_factor)
-            rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                self.log(f"Error al abrir el video: {video_path}")
+                continue
+    
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            duration_sec = total_frames / fps if fps > 0 else 0
             
-            # Detect Faces
-            face_locations = face_recognition.face_locations(rgb_small_frame)
-            face_encodings = face_recognition.face_encodings(rgb_small_frame, face_locations)
-            
-            match_found_in_frame = False
-
-            for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
-                # Scale back up for display RELATIVE TO PROCESS FRAME
-                rel_top = int(top / scale_factor)
-                rel_right = int(right / scale_factor)
-                rel_bottom = int(bottom / scale_factor)
-                rel_left = int(left / scale_factor)
-                
-                # Add ROI Offset to get GLOBAL coordinates (for drawing on original frame)
-                disp_top = rel_top + roi_offset_y
-                disp_right = rel_right + roi_offset_x
-                disp_bottom = rel_bottom + roi_offset_y
-                disp_left = rel_left + roi_offset_x
-                
-                name = "Desconocido"
-                color = (0, 255, 255) # Yellow
-                match_found = False
-                similarity = 0.0
-
-                if search_mode == "reference" and ref_encoding is not None:
-                    # Compare with reference
-                    # Adjust tolerance mapping: 80% sim -> ~0.45 tolerance (Strict but working)
-                    # Formula: tolerance = 0.9 - (sim_scale / 100 * 0.6)
-                    # 100% -> 0.3 (Very Strict)
-                    # 80% -> 0.42 (Strict)
-                    # 50% -> 0.6 (Standard)
-                    # 0% -> 0.9 (Loose)
-                    tol = 0.9 - (self.sim_scale.get() / 100.0 * 0.6)
-                    
-                    # Calculate distance first for debugging
-                    dist = face_recognition.face_distance([ref_encoding], face_encoding)[0]
-                    # print(f"DEBUG: Dist: {dist:.4f} | Tol: {tol:.4f}") # Uncomment for verbose debug
-                    
-                    if dist <= tol:
-                        match_found = True
-                        name = "Coincidencia"
-                        similarity = 1.0 - dist
-
-                elif search_mode == "database" and known_face_encodings:
-                    # Compare with DB
-                    tol = 0.9 - (self.sim_scale.get() / 100.0 * 0.6)
-                    face_distances = face_recognition.face_distance(known_face_encodings, face_encoding)
-                    best_match_index = np.argmin(face_distances)
-                    dist = face_distances[best_match_index]
-                    
-                    if dist <= tol:
-                        name = known_face_names[best_match_index]
-                        match_found = True
-                        similarity = 1.0 - dist
-                
-                # Draw Box (ALWAYS)
-                if match_found:
-                    color = (0, 255, 0) # Green
-                    match_found_in_frame = True
-                
-                # Draw on frame BEFORE saving
-                cv2.rectangle(frame, (disp_left, disp_top), (disp_right, disp_bottom), color, 2)
-                cv2.putText(frame, name, (disp_left, disp_top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
-
-                # Save Match (Now frame has the box)
-                if match_found and session_id:
-                    self.save_match(session_id, session_dir, frame, (disp_top, disp_right, disp_bottom, disp_left), 
-                                  frame_count/fps, similarity)
-            
-            # --- HANDLE UNRECOGNIZED FACES ---
-            if not match_found_in_frame and len(face_locations) > 0:
-                # If there are faces but NO match found, we save them as "Unknown"
-                if session_id and session_dir:
-                    try:
-                        timestamp = frame_count / fps if fps > 0 else 0
-                        ts_str = str(timedelta(seconds=int(timestamp)))
-                        
-                        # 1. Save Full Frame
-                        filename_full = f"unknown_full_{int(timestamp*1000)}.jpg"
-                        filepath_full = os.path.join(session_dir, "Desconocidos", "Full", filename_full)
-                        cv2.imwrite(filepath_full, frame)
-                        hash_full = security_utils.calculate_file_hash(filepath_full)
-                        
-                        # 2. Save Face Crops (for all faces in frame)
-                        for i, (top, right, bottom, left) in enumerate(face_locations):
-                            # Scale back up
-                            disp_top = int(top / scale_factor)
-                            disp_right = int(right / scale_factor)
-                            disp_bottom = int(bottom / scale_factor)
-                            disp_left = int(left / scale_factor)
-                            
-                            # Ensure bounds
-                            h, w = frame.shape[:2]
-                            disp_top = max(0, disp_top); disp_left = max(0, disp_left)
-                            disp_bottom = min(h, disp_bottom); disp_right = min(w, disp_right)
-                            
-                            face_crop = frame[disp_top:disp_bottom, disp_left:disp_right]
-                            if face_crop.size == 0: continue
-                            
-                            filename_crop = f"unknown_crop_{int(timestamp*1000)}_{i}.jpg"
-                            filepath_crop = os.path.join(session_dir, "Desconocidos", "Crops", filename_crop)
-                            cv2.imwrite(filepath_crop, face_crop)
-                            hash_crop = security_utils.calculate_file_hash(filepath_crop)
-                            
-                            # 3. Save to DB
-                            conn = sqlite3.connect(DB_PATH)
-                            cursor = conn.cursor()
-                            cursor.execute("INSERT INTO rostros_desconocidos (sesion_id, timestamp_video, ruta_full_frame, ruta_face_crop, hash_full, hash_face) VALUES (?, ?, ?, ?, ?, ?)",
-                                           (session_id, ts_str, filepath_full, filepath_crop, hash_full, hash_crop))
-                            conn.commit()
-                            conn.close()
-                            
-                    except Exception as e:
-                        print(f"Error saving unknown face: {e}")
-            # ---------------------------------
-
-            if match_found_in_frame:
-                matches_found += 1
-                timestamp = frame_count / fps if fps > 0 else 0
-                ts_str = str(timedelta(seconds=int(timestamp)))
-                self.log(f"COINCIDENCIA ENCONTRADA en {ts_str} (Frame {frame_count})")
-                
-                # Play sound (Check Mute)
-                if not self.is_muted:
-                    current_time = time.time()
-                    if not hasattr(self, 'last_sound_time') or (current_time - self.last_sound_time > 2.0):
-                        if os.path.exists(MATCH_SOUND_PATH):
-                            try:
-                                winsound.PlaySound(MATCH_SOUND_PATH, winsound.SND_FILENAME | winsound.SND_ASYNC)
-                                self.last_sound_time = current_time
-                            except Exception as e:
-                                print(f"Error playing sound: {e}")
-                        else:
-                            # Optional: Play system beep if file missing
-                            # winsound.MessageBeep()
-                            pass
-
-            # --- DRAW ROI ON FRAME ---
-            if self.roi:
-                rx, ry, rw, rh = self.roi
-                # Draw "French Blue" Box (BGR: 187, 114, 0)
-                cv2.rectangle(frame, (rx, ry), (rx+rw, ry+rh), (187, 114, 0), 5)
-                cv2.putText(frame, "Zona Busqueda", (rx, ry-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (187, 114, 0), 2)
-            # -------------------------
-
-            # Update Video Preview
-            try:
-                # Maintain aspect ratio
-                h, w = frame.shape[:2]
-                aspect_ratio = w / h
-                target_w, target_h = 320, 240
-                
-                if w > h:
-                    new_w = target_w
-                    new_h = int(target_w / aspect_ratio)
-                else:
-                    new_h = target_h
-                    new_w = int(target_h * aspect_ratio)
-                    
-                display_frame = cv2.resize(frame, (new_w, new_h))
-                
-                # --- APPLY VISUAL ENHANCEMENTS (Display Only) ---
-                display_frame = self.apply_visual_enhancements(display_frame)
-                # ------------------------------------------------
-                
-                img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
-                imgtk = ImageTk.PhotoImage(image=img)
-                self.after(0, lambda: self._update_video_label(imgtk))
-                self.video_img_ref = imgtk 
-            except Exception as e:
-                pass
-            
-            # --- UPDATE ZOOM MONITOR ---
-            self.update_zoom_monitor(frame)
-            # ---------------------------
-            
-            # Update Progress & Time
-            current_sec = frame_count / fps if fps > 0 else 0
-            
-            # Calculate Absolute Time
+            # Parse DAV filename for absolute time
+            dav_start_dt, dav_end_dt = self.parse_dav_filename(video_path)
             if dav_start_dt:
-                current_abs_time = dav_start_dt + timedelta(seconds=current_sec)
-                time_str = current_abs_time.strftime("%H:%M:%S")
-            else:
-                time_str = str(timedelta(seconds=int(current_sec)))
+                self.log(f"Video DAV detectado. Inicio: {dav_start_dt}")
             
-            # Update UI (Thread-safe)
-            self.after(0, lambda v=current_sec, t=time_str: self._update_time_ui(v, t))
-        
-        cap.release()
+            # Update Slider Range & Total Time Label
+            self.time_slider.config(to=duration_sec)
+            self.lbl_total_time.config(text=str(timedelta(seconds=int(duration_sec))))
+    
+            frame_count = 0
+            self.last_frame = None # Store last valid frame for pause updates
+            
+            # Process frames
+            while self.is_searching and self.search_id == my_search_id:
+                # --- Playback Control Logic ---
+                
+                # 1. Handle Seek
+                if self.seek_request is not None:
+                    target_sec = self.seek_request
+                    target_frame = int(target_sec * fps)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+                    frame_count = target_frame
+                    self.seek_request = None
+                    # If paused, read one frame to update view then stay paused
+                    if self.paused:
+                        ret, frame = cap.read()
+                        if ret:
+                            # Update view logic (simplified copy from below)
+                            try:
+                                h, w = frame.shape[:2]
+                                aspect_ratio = w / h
+                                target_w, target_h = 320, 240
+                                if w > h: new_w = target_w; new_h = int(target_w / aspect_ratio)
+                                else: new_h = target_h; new_w = int(target_h * aspect_ratio)
+                                display_frame = cv2.resize(frame, (new_w, new_h))
+                                img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
+                                imgtk = ImageTk.PhotoImage(image=img)
+                                self.after(0, lambda: self._update_video_label(imgtk))
+                            except: pass
+                        continue
+    
+                # 2. Handle Pause
+                if self.paused:
+                    if self.step_once:
+                        self.step_once = False
+                        # Proceed to read ONE frame
+                    else:
+                        # If paused, try to update Zoom Monitor with last frame (in case user changes visual settings or opens zoom)
+                        if self.last_frame is not None:
+                             self.update_zoom_monitor(self.last_frame)
+                        
+                        time.sleep(0.1)
+                        continue
+    
+                # 3. Handle Speed (Skip frames)
+                # If speed > 1.0, we skip frames. 
+                # E.g., 2x -> read 2, process last. 4x -> read 4, process last.
+                # Simple implementation: Loop skip
+                skip_count = int(self.playback_speed) - 1
+                for _ in range(skip_count):
+                    cap.read() # Discard
+                    frame_count += 1
+                
+                # Read the actual frame to process
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                
+                frame_count += 1
+                self.last_frame = frame.copy() # Save for pause mode
+                
+                # Resize for speed
+                scale_factor = 0.5
+                
+                # --- ROI LOGIC START ---
+                process_frame = frame
+                roi_offset_x = 0
+                roi_offset_y = 0
+                
+                if self.roi:
+                    rx, ry, rw, rh = self.roi
+                    # Ensure bounds
+                    h, w = frame.shape[:2]
+                    rx = max(0, rx); ry = max(0, ry)
+                    rw = min(w - rx, rw); rh = min(h - ry, rh)
+                    
+                    if rw > 0 and rh > 0:
+                        process_frame = frame[ry:ry+rh, rx:rx+rw]
+                        roi_offset_x = rx
+                        roi_offset_y = ry
+                # -----------------------
+    
+                small_frame = cv2.resize(process_frame, (0, 0), fx=scale_factor, fy=scale_factor)
+                rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+                
+                # Detect Faces
+                face_locations = face_recognition.face_locations(rgb_small_frame)
+                face_encodings = face_recognition.face_encodings(rgb_small_frame, face_locations)
+                
+                match_found_in_frame = False
+    
+                for (top, right, bottom, left), face_encoding in zip(face_locations, face_encodings):
+                    # Scale back up for display RELATIVE TO PROCESS FRAME
+                    rel_top = int(top / scale_factor)
+                    rel_right = int(right / scale_factor)
+                    rel_bottom = int(bottom / scale_factor)
+                    rel_left = int(left / scale_factor)
+                    
+                    # Add ROI Offset to get GLOBAL coordinates (for drawing on original frame)
+                    disp_top = rel_top + roi_offset_y
+                    disp_right = rel_right + roi_offset_x
+                    disp_bottom = rel_bottom + roi_offset_y
+                    disp_left = rel_left + roi_offset_x
+                    
+                    name = "Desconocido"
+                    color = (0, 255, 255) # Yellow
+                    match_found = False
+                    similarity = 0.0
+    
+                    if search_mode == "reference" and ref_encoding is not None:
+                        # Compare with reference
+                        # Adjust tolerance mapping: 80% sim -> ~0.45 tolerance (Strict but working)
+                        # Formula: tolerance = 0.9 - (sim_scale / 100 * 0.6)
+                        # 100% -> 0.3 (Very Strict)
+                        # 80% -> 0.42 (Strict)
+                        # 50% -> 0.6 (Standard)
+                        # 0% -> 0.9 (Loose)
+                        tol = 0.9 - (self.sim_scale.get() / 100.0 * 0.6)
+                        
+                        # Calculate distance first for debugging
+                        dist = face_recognition.face_distance([ref_encoding], face_encoding)[0]
+                        # print(f"DEBUG: Dist: {dist:.4f} | Tol: {tol:.4f}") # Uncomment for verbose debug
+                        
+                        if dist <= tol:
+                            match_found = True
+                            name = os.path.basename(img_path)
+                            similarity = 1.0 - dist
+    
+                    elif search_mode == "database" and known_face_encodings:
+                        # Compare with DB
+                        tol = 0.9 - (self.sim_scale.get() / 100.0 * 0.6)
+                        face_distances = face_recognition.face_distance(known_face_encodings, face_encoding)
+                        best_match_index = np.argmin(face_distances)
+                        dist = face_distances[best_match_index]
+                        
+                        if dist <= tol:
+                            name = known_face_names[best_match_index]
+                            match_found = True
+                            similarity = 1.0 - dist
+                    
+                    # Draw Box (ALWAYS)
+                    if match_found:
+                        color = (0, 255, 0) # Green
+                        match_found_in_frame = True
+                    
+                    # Draw on frame BEFORE saving
+                    cv2.rectangle(frame, (disp_left, disp_top), (disp_right, disp_bottom), color, 2)
+                    cv2.putText(frame, name, (disp_left, disp_top - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    
+                    # Save Match (Now frame has the box)
+                    if match_found and session_id:
+                        self.save_match(session_id, session_dir, frame, (disp_top, disp_right, disp_bottom, disp_left), 
+                                      frame_count/fps, similarity, person_name=name)
+                
+                # --- HANDLE UNRECOGNIZED FACES ---
+                if not match_found_in_frame and len(face_locations) > 0:
+                    # If there are faces but NO match found, we save them as "Unknown"
+                    if session_id and session_dir:
+                        try:
+                            timestamp = frame_count / fps if fps > 0 else 0
+                            ts_str = str(timedelta(seconds=int(timestamp)))
+                            
+                            # 1. Save Full Frame
+                            filename_full = f"unknown_full_{int(timestamp*1000)}.jpg"
+                            filepath_full = os.path.join(session_dir, "Desconocidos", "Full", filename_full)
+                            cv2.imwrite(filepath_full, frame)
+                            hash_full = security_utils.calculate_file_hash(filepath_full)
+                            
+                            # 2. Save Face Crops (for all faces in frame)
+                            for i, (top, right, bottom, left) in enumerate(face_locations):
+                                # Scale back up
+                                disp_top = int(top / scale_factor)
+                                disp_right = int(right / scale_factor)
+                                disp_bottom = int(bottom / scale_factor)
+                                disp_left = int(left / scale_factor)
+                                
+                                # Ensure bounds
+                                h, w = frame.shape[:2]
+                                disp_top = max(0, disp_top); disp_left = max(0, disp_left)
+                                disp_bottom = min(h, disp_bottom); disp_right = min(w, disp_right)
+                                
+                                face_crop = frame[disp_top:disp_bottom, disp_left:disp_right]
+                                if face_crop.size == 0: continue
+                                
+                                filename_crop = f"unknown_crop_{int(timestamp*1000)}_{i}.jpg"
+                                filepath_crop = os.path.join(session_dir, "Desconocidos", "Crops", filename_crop)
+                                cv2.imwrite(filepath_crop, face_crop)
+                                hash_crop = security_utils.calculate_file_hash(filepath_crop)
+                                
+                                # 3. Save to DB
+                                conn = sqlite3.connect(DB_PATH)
+                                cursor = conn.cursor()
+                                cursor.execute("INSERT INTO rostros_desconocidos (sesion_id, timestamp_video, ruta_full_frame, ruta_face_crop, hash_full, hash_face) VALUES (?, ?, ?, ?, ?, ?)",
+                                               (session_id, ts_str, filepath_full, filepath_crop, hash_full, hash_crop))
+                                conn.commit()
+                                conn.close()
+                                
+                        except Exception as e:
+                            print(f"Error saving unknown face: {e}")
+                # ---------------------------------
+    
+                if match_found_in_frame:
+                    matches_found += 1
+                    timestamp = frame_count / fps if fps > 0 else 0
+                    ts_str = str(timedelta(seconds=int(timestamp)))
+                    self.log(f"COINCIDENCIA ENCONTRADA en {ts_str} (Frame {frame_count})")
+                    
+                    # Play sound (Check Mute)
+                    if not self.is_muted:
+                        current_time = time.time()
+                        if not hasattr(self, 'last_sound_time') or (current_time - self.last_sound_time > 2.0):
+                            if os.path.exists(MATCH_SOUND_PATH):
+                                try:
+                                    winsound.PlaySound(MATCH_SOUND_PATH, winsound.SND_FILENAME | winsound.SND_ASYNC)
+                                    self.last_sound_time = current_time
+                                except Exception as e:
+                                    print(f"Error playing sound: {e}")
+                            else:
+                                # Optional: Play system beep if file missing
+                                # winsound.MessageBeep()
+                                pass
+    
+                # --- DRAW ROI ON FRAME ---
+                if self.roi:
+                    rx, ry, rw, rh = self.roi
+                    # Draw "French Blue" Box (BGR: 187, 114, 0)
+                    cv2.rectangle(frame, (rx, ry), (rx+rw, ry+rh), (187, 114, 0), 5)
+                    cv2.putText(frame, "Zona Busqueda", (rx, ry-10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (187, 114, 0), 2)
+                # -------------------------
+    
+                # Update Video Preview
+                try:
+                    # Maintain aspect ratio
+                    h, w = frame.shape[:2]
+                    aspect_ratio = w / h
+                    target_w, target_h = 320, 240
+                    
+                    if w > h:
+                        new_w = target_w
+                        new_h = int(target_w / aspect_ratio)
+                    else:
+                        new_h = target_h
+                        new_w = int(target_h * aspect_ratio)
+                        
+                    display_frame = cv2.resize(frame, (new_w, new_h))
+                    
+                    # --- APPLY VISUAL ENHANCEMENTS (Display Only) ---
+                    display_frame = self.apply_visual_enhancements(display_frame)
+                    # ------------------------------------------------
+                    
+                    img = Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
+                    imgtk = ImageTk.PhotoImage(image=img)
+                    self.after(0, lambda: self._update_video_label(imgtk))
+                    self.video_img_ref = imgtk 
+                except Exception as e:
+                    pass
+                
+                # --- UPDATE ZOOM MONITOR ---
+                self.update_zoom_monitor(frame)
+                # ---------------------------
+                
+                # Update Progress & Time
+                current_sec = frame_count / fps if fps > 0 else 0
+                
+                # Calculate Absolute Time
+                if dav_start_dt:
+                    current_abs_time = dav_start_dt + timedelta(seconds=current_sec)
+                    time_str = current_abs_time.strftime("%H:%M:%S")
+                else:
+                    time_str = str(timedelta(seconds=int(current_sec)))
+                
+                # Update UI (Thread-safe)
+                self.after(0, lambda v=current_sec, t=time_str: self._update_time_ui(v, t))
+            
+            cap.release()
         self.log(f"Búsqueda finalizada. Coincidencias encontradas: {matches_found}")
         self.after(0, self.reset_ui_after_search)
 
