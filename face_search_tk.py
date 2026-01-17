@@ -302,6 +302,8 @@ class FaceSearchApp(tk.Tk):
         self.search_id = None # Unique ID for current search thread
         self.ref_encoding = None # Initialize ref_encoding
         self.selected_video_paths = [] # Store list of selected video files
+        self.is_scanning = False # Flag to control scanning process
+        self.show_preview_var = tk.BooleanVar(value=True) # Checkbox variable
 
         self.create_menu()
         self.create_widgets()
@@ -366,9 +368,20 @@ class FaceSearchApp(tk.Tk):
         # Main Container
         main_tab = self.tab_analysis
         
-        # --- Top: Controls & Parameters ---
-        controls_frame = tk.LabelFrame(main_tab, text="Configuración del Escaneo", bg="#2c3e50", fg="white")
-        controls_frame.pack(fill="x", padx=10, pady=10)
+        # --- Top: Controls & Parameters & Video Preview ---
+        top_container = tk.Frame(main_tab, bg="#2c3e50")
+        top_container.pack(fill="x", padx=10, pady=10)
+
+        # Left: Controls
+        controls_frame = tk.LabelFrame(top_container, text="Configuración del Escaneo", bg="#2c3e50", fg="white")
+        controls_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        
+        # Right: Video Preview
+        video_preview_frame = tk.LabelFrame(top_container, text="Vista Previa", bg="#2c3e50", fg="white")
+        video_preview_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
+        
+        self.anl_video_label = tk.Label(video_preview_frame, bg="black")
+        self.anl_video_label.pack(fill="both", expand=True, padx=5, pady=5)
         
         # File Selection
         tk.Label(controls_frame, text="Archivo de Video:", bg="#2c3e50", fg="white").grid(row=0, column=0, padx=5, pady=5, sticky="e")
@@ -388,10 +401,21 @@ class FaceSearchApp(tk.Tk):
         tk.Scale(controls_frame, from_=0, to=500, orient="horizontal", variable=self.anl_min_quality, 
                  bg="#2c3e50", fg="white", highlightthickness=0, label="Desenfoque").grid(row=1, column=3, sticky="ew", padx=5)
 
-        # Actions
-        self.btn_start_scan = tk.Button(controls_frame, text="▶ INICIAR ESCANEO", command=self.start_video_scan, 
+        # Actions Frame
+        actions_subframe = tk.Frame(controls_frame, bg="#2c3e50")
+        actions_subframe.grid(row=2, column=0, columnspan=4, pady=10)
+
+        self.cb_preview = tk.Checkbutton(actions_subframe, text="Mostrar Vista Previa", variable=self.show_preview_var, 
+                                         bg="#2c3e50", fg="white", selectcolor="#2c3e50", activebackground="#2c3e50", activeforeground="white")
+        self.cb_preview.pack(side="top", pady=(0, 5))
+
+        self.btn_start_scan = tk.Button(actions_subframe, text="▶ INICIAR ESCANEO", command=self.start_video_scan, 
                                         bg="#27ae60", fg="white", font=("Arial", 11, "bold"), width=20)
-        self.btn_start_scan.grid(row=2, column=0, columnspan=4, pady=10)
+        self.btn_start_scan.pack(side="left", padx=5)
+
+        self.btn_stop_scan = tk.Button(actions_subframe, text="⏹ DETENER", command=self.stop_video_scan, 
+                                       bg="#c0392b", fg="white", font=("Arial", 11, "bold"), width=15, state="disabled")
+        self.btn_stop_scan.pack(side="left", padx=5)
         
         # Progress Bar
         self.anl_progress = ttk.Progressbar(controls_frame, orient="horizontal", length=100, mode="determinate")
@@ -429,8 +453,10 @@ class FaceSearchApp(tk.Tk):
             messagebox.showerror("Error", "Seleccione un archivo de video válido.")
             return
             
-        # Disable Button
+        # UI Updates
+        self.is_scanning = True
         self.btn_start_scan.config(state="disabled", text="Escaneando...")
+        self.btn_stop_scan.config(state="normal")
         self.anl_progress['value'] = 0
         
         # Clear Gallery
@@ -439,6 +465,12 @@ class FaceSearchApp(tk.Tk):
         
         # Start Thread
         threading.Thread(target=self._scan_process, args=(video_path,), daemon=True).start()
+
+    def stop_video_scan(self):
+        if self.is_scanning:
+            self.is_scanning = False
+            self.lbl_anl_status.config(text="Deteniendo escaneo...")
+            self.btn_stop_scan.config(state="disabled")
 
     def _scan_process(self, video_path):
         """
@@ -482,12 +514,62 @@ class FaceSearchApp(tk.Tk):
             
             self.after(0, lambda: self.lbl_anl_status.config(text="Escaneando y analizando rostros..."))
 
+            # Optimización Rostro Único
+            last_single_face_enc = None
+            last_single_face_cluster_idx = None
+            
+            # Debug Visualization
+            last_detections = [] # [(rect, quality_score), ...]
+
             while True:
+                if not self.is_scanning:
+                    break
+
                 ret, frame = cap.read()
                 if not ret: break
                 
                 frame_count += 1
-                if frame_count % mod_frame != 0: continue
+                
+                # --- UPDATE UI PREVIEW ---
+                if self.show_preview_var.get() and frame_count % 2 == 0: 
+                    try:
+                        params_height = 250
+                        h, w = frame.shape[:2]
+                        if h > 0:
+                            aspect = w / h
+                            new_h = params_height
+                            new_w = int(aspect * new_h)
+                            preview_frame = cv2.resize(frame, (new_w, new_h))
+                            
+                            # Draw Debug Boxes (from last processing frame)
+                            scale_preview = new_h / h
+                            
+                            for (top, right, bottom, left), score in last_detections:
+                                pt1 = (int(left * scale_preview), int(top * scale_preview))
+                                pt2 = (int(right * scale_preview), int(bottom * scale_preview))
+                                
+                                color = (0, 255, 0) # Green if valid
+                                if score < min_quality_score:
+                                    color = (0, 0, 255) # Red if filtered
+                                    
+                                cv2.rectangle(preview_frame, pt1, pt2, color, 2)
+                                cv2.putText(preview_frame, f"Blur: {int(score)}", (pt1[0], pt1[1]-5), 
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+
+                            preview_rgb = cv2.cvtColor(preview_frame, cv2.COLOR_BGR2RGB)
+                            preview_img = Image.fromarray(preview_rgb)
+                            preview_tk = ImageTk.PhotoImage(preview_img)
+                            self.after(0, lambda img=preview_tk: self.anl_video_label.config(image=img))
+                            self.anl_video_label.image = preview_tk
+                    except Exception as e:
+                        print(f"Error preview: {e}")
+
+                # --- CONTROL DE FRECUENCIA DINAMICO ---
+                current_mod_frame = mod_frame
+                if last_single_face_enc is not None:
+                    current_mod_frame = 2 
+
+                if frame_count % current_mod_frame != 0: continue
                 
                 # --- PROCESSING ---
                 small_frame = cv2.resize(frame, (0, 0), fx=0.5, fy=0.5)
@@ -495,9 +577,21 @@ class FaceSearchApp(tk.Tk):
                 
                 # Detect
                 face_locations = face_recognition.face_locations(rgb_small)
+                
+                # Capture Detections for Debugging (Update last_detections)
+                current_detections_debug = []
+                
+                # Lógica Continuidad Rostro Único
+                is_single_face_mode = False
+                if len(face_locations) == 1:
+                    is_single_face_mode = True
+                else:
+                    last_single_face_enc = None
+                    last_single_face_cluster_idx = None
+
                 if not face_locations:
+                    last_detections = [] # Clear if no faces
                     processed_count += 1
-                    # Progress update
                     prog = (frame_count / total_frames) * 100
                     if processed_count % 10 == 0:
                         self.after(0, lambda v=prog: self.anl_progress.configure(value=v))
@@ -506,13 +600,11 @@ class FaceSearchApp(tk.Tk):
                 # Encode
                 face_encodings = face_recognition.face_encodings(rgb_small, face_locations)
                 
-                for (top, right, bottom, left), encoding in zip(face_locations, face_encodings):
+                for i, ((top, right, bottom, left), encoding) in enumerate(zip(face_locations, face_encodings)):
                     # 1. Quality Check
-                    # Scale coords back to original
-                    multiplier = 2 # because fx=0.5
+                    multiplier = 2 
                     orig_top, orig_right, orig_bottom, orig_left = top*2, right*2, bottom*2, left*2
                     
-                    # Ensure bounds
                     h, w = frame.shape[:2]
                     orig_top = max(0, orig_top); orig_left = max(0, orig_left)
                     orig_bottom = min(h, orig_bottom); orig_right = min(w, orig_right)
@@ -520,34 +612,69 @@ class FaceSearchApp(tk.Tk):
                     face_crop = frame[orig_top:orig_bottom, orig_left:orig_right]
                     if face_crop.size == 0: continue
                     
-                    # Score calculation
-                    # a. Resolution Score (width * height)
                     res_score = (orig_right - orig_left) * (orig_bottom - orig_top)
-                    
-                    # b. Blurriness Score (Laplacian)
                     gray_crop = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
                     blur_score = cv2.Laplacian(gray_crop, cv2.CV_64F).var()
                     
-                    # Filter by blur
-                    if blur_score < min_quality_score: 
-                        continue # Too blurry
+                    # Store debugging info regardless of filter
+                    current_detections_debug.append(((orig_top, orig_right, orig_bottom, orig_left), blur_score))
                     
-                    # Combined Score (Normalization roughly: Res > 100x100=10000, Blur > 100)
-                    # Let's prioritize Blur for "Sharpness" and Size for "Detail"
+                    if blur_score < min_quality_score: 
+                        continue  
+                    
                     quality_score = blur_score * np.log(res_score + 1)
                     
                     # 2. Clustering / Matching
                     match_found = False
                     
-                    # Compare with existing cluster representatives
-                    if clusters:
-                        # Get list of encodings from clusters (using their 'best' encoding for now, or average)
+                    # --- OPTIMIZATION SHORTCUT ---
+                    # Si estamos en modo single face y tenemos tracking previo
+                    if is_single_face_mode and last_single_face_enc is not None and last_single_face_cluster_idx is not None:
+                        # Comparar SOLO con el ultimo detectado
+                        dist = face_recognition.face_distance([last_single_face_enc], encoding)[0]
+                        if dist < threshold:
+                            # Match rapido!
+                            match_found = True
+                            idx_to_update = last_single_face_cluster_idx
+                            if idx_to_update < len(clusters): # Safety check
+                                cluster = clusters[idx_to_update]
+                                cluster["count"] += 1
+                                cluster["timestamps"].append(frame_count / fps)
+                                if quality_score > cluster["best_image"]["score"]:
+                                    cluster["best_image"] = {
+                                        "score": quality_score,
+                                        "frame": face_crop.copy(),
+                                        "encoding": encoding
+                                    }
+                                
+                                # Compress Full Frame
+                                ret_enc, full_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                                full_frame_bytes = full_buf.tobytes() if ret_enc else None
+
+                                cluster["candidates"].append({
+                                    "score": quality_score, 
+                                    "frame": face_crop.copy(),
+                                    "full_frame_buf": full_frame_bytes
+                                })
+                                cluster["candidates"].sort(key=lambda x: x["score"], reverse=True)
+                                if len(cluster["candidates"]) > 20:
+                                    cluster["candidates"] = cluster["candidates"][:20]
+                                
+                                # Actualizar tracking enc (promedio movil? o el nuevo?)
+                                # Usar el nuevo encoding para mantener tracking actualizado a la pose actual
+                                last_single_face_enc = encoding
+                                continue # Saltar al siguiente frame (break loop de rostros, que es 1 solo)
+                            else:
+                                # Fallback si indice invalido
+                                last_single_face_enc = None
+
+                    # --- NORMAL SEARCH ---
+                    if not match_found and clusters:
                         known_encodings = [c["best_image"]["encoding"] for c in clusters]
                         matches = face_recognition.compare_faces(known_encodings, encoding, tolerance=threshold)
                         distances = face_recognition.face_distance(known_encodings, encoding)
                         
                         if True in matches:
-                            # Find best match
                             best_match_idx = np.argmin(distances)
                             if distances[best_match_idx] <= threshold:
                                 match_found = True
@@ -555,42 +682,63 @@ class FaceSearchApp(tk.Tk):
                                 cluster["count"] += 1
                                 cluster["timestamps"].append(frame_count / fps)
                                 
-                                # Check if this new face is "Better" than the stored best
                                 if quality_score > cluster["best_image"]["score"]:
-                                    # Update best image
                                     cluster["best_image"] = {
                                         "score": quality_score,
                                         "frame": face_crop.copy(),
                                         "encoding": encoding
                                     }
                                 
-                                # Add to candidates (Maintain Top 20)
+                                # Compress Full Frame for Context (JPG)
+                                # We only store this for potential candidates.
+                                ret_enc, full_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                                full_frame_bytes = full_buf.tobytes() if ret_enc else None
+                                
                                 cluster["candidates"].append({
-                                    "score": quality_score,
-                                    "frame": face_crop.copy()
+                                    "score": quality_score, 
+                                    "frame": face_crop.copy(),
+                                    "full_frame_buf": full_frame_bytes # Store compressed context
                                 })
-                                # Sort and trim
                                 cluster["candidates"].sort(key=lambda x: x["score"], reverse=True)
                                 if len(cluster["candidates"]) > 20:
                                     cluster["candidates"] = cluster["candidates"][:20]
-
+                                    
+                                # Actualizar tracking si es single face
+                                if is_single_face_mode:
+                                    last_single_face_enc = encoding
+                                    last_single_face_cluster_idx = best_match_idx
                     
                     if not match_found:
                         # Create new cluster
-                        clusters.append({
-                            "id": str(uuid.uuid4()),
+                        new_id = str(uuid.uuid4())
+                        
+                        # Compress Full Frame
+                        ret_enc, full_buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                        full_frame_bytes = full_buf.tobytes() if ret_enc else None
+                        
+                        new_cluster = {
+                            "id": new_id,
                             "best_image": {
                                 "score": quality_score,
                                 "frame": face_crop.copy(),
                                 "encoding": encoding
                             },
                             "candidates": [{
-                                "score": quality_score,
-                                "frame": face_crop.copy()
+                                "score": quality_score, 
+                                "frame": face_crop.copy(),
+                                "full_frame_buf": full_frame_bytes
                             }],
                             "count": 1,
                             "timestamps": [frame_count / fps]
-                        })
+                        }
+                        clusters.append(new_cluster)
+                        
+                        if is_single_face_mode:
+                            last_single_face_enc = encoding
+                            last_single_face_cluster_idx = len(clusters) - 1
+                            
+                # Commit debug info
+                last_detections = current_detections_debug
                 
                 # UI Update (Progress)
                 processed_count += 1
@@ -601,13 +749,23 @@ class FaceSearchApp(tk.Tk):
             cap.release()
             
             # --- FINISHED PROCESSING ---
-            self.after(0, lambda: self.lbl_anl_status.config(text=f"Análisis completado. Encontrados {len(clusters)} perfiles únicos."))
+            msg = f"Análisis completado. Encontrados {len(clusters)} perfiles únicos."
+            if not self.is_scanning:
+                msg = "Análisis detenido por el usuario."
+
+            self.after(0, lambda: self.lbl_anl_status.config(text=msg))
             self.after(0, lambda: self.anl_progress.configure(value=100))
-            self.after(0, lambda: self.btn_start_scan.config(state="normal", text="▶ INICIAR ESCANEO"))
+            
+            def reset_ui():
+                self.btn_start_scan.config(state="normal", text="▶ INICIAR ESCANEO")
+                self.btn_stop_scan.config(state="disabled")
+                self.is_scanning = False
+
+            self.after(0, reset_ui)
 
             # --- DISPLAY RESULTS ---
-            # Filter Noise (e.g., clusters with < 3 detections)
-            valid_clusters = [c for c in clusters if c["count"] >= 3]
+            # Filter Noise (e.g., clusters with < 1 detections - essentially show all)
+            valid_clusters = [c for c in clusters if c["count"] >= 1]
             # Sort by count (most frequent people first)
             valid_clusters.sort(key=lambda x: x["count"], reverse=True)
             
@@ -668,16 +826,21 @@ class FaceSearchApp(tk.Tk):
             lbl_img.bind("<Double-Button-1>", lambda e, c=cluster: self.open_candidate_selection(c))
 
     def open_candidate_selection(self, cluster):
-        """Opens a window to view all candidate images for a cluster and select one."""
+        """Opens a window to view all candidate images for a cluster and select multiple."""
         sel_win = tk.Toplevel(self)
-        sel_win.title(f"Seleccionar Mejor Imagen (Total: {len(cluster['candidates'])})")
-        sel_win.geometry("900x600")
+        sel_win.title(f"Seleccionar Multiples - Total: {len(cluster['candidates'])}")
+        sel_win.geometry("900x650")
         sel_win.config(bg="#2c3e50")
         
-        # Heading
-        tk.Label(sel_win, text="Seleccione la imagen más clara para el registro:", bg="#2c3e50", fg="white", font=("Arial", 12)).pack(pady=10)
+        # State
+        sel_win.selected_candidates = [] # List of candidate dictionaries
+        sel_win.ui_refs = {} # map index to (frame, label)
         
-        # Scrollable Canvas for Grid
+        # Heading
+        tk.Label(sel_win, text=f"Cluster ID: {cluster['id'][:8]}...", bg="#2c3e50", fg="#bdc3c7", font=("Arial", 9)).pack(pady=(5,0))
+        tk.Label(sel_win, text="Seleccione las mejores capturas (3-10 recomendadas):", bg="#2c3e50", fg="white", font=("Arial", 12)).pack(pady=5)
+        
+        # Scrollable Canvas
         canvas = tk.Canvas(sel_win, bg="#34495e", highlightthickness=0)
         scrollbar = ttk.Scrollbar(sel_win, orient="vertical", command=canvas.yview)
         
@@ -686,53 +849,75 @@ class FaceSearchApp(tk.Tk):
         
         canvas.configure(yscrollcommand=scrollbar.set)
         
-        canvas.pack(side="left", fill="both", expand=True, padx=10, pady=10)
+        canvas.pack(side="top", fill="both", expand=True, padx=10, pady=10)
         scrollbar.pack(side="right", fill="y")
         
         content.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         
-        # self.candidate_refs = [] # Keep refs to prevent GC
-        # Actually, we need to be careful with GC. Let's bind refs to the window object.
         sel_win.image_refs = []
         
         cols = 5
         can_list = cluster["candidates"]
         
+        def toggle_selection(idx, cand):
+            c_frame, c_lbl = sel_win.ui_refs[idx]
+            if cand in sel_win.selected_candidates:
+                # Deselect
+                sel_win.selected_candidates.remove(cand)
+                c_frame.config(bg="#2c3e50", bd=2)
+            else:
+                # Select
+                sel_win.selected_candidates.append(cand)
+                c_frame.config(bg="#2ecc71", bd=4)
+                
+            btn_confirm.config(text=f"Confirmar Selección ({len(sel_win.selected_candidates)})")
+
         for i, cand in enumerate(can_list):
             row = i // cols
             col = i % cols
             
             # Frame
             c_frame = tk.Frame(content, bg="#2c3e50", bd=2, relief="groove")
-            c_frame.grid(row=row, column=col, padx=5, pady=5)
+            c_frame.grid(row=row, column=col, padx=4, pady=4)
             
             # Image
             cv_img = cand["frame"]
-            cv_thumb = cv2.resize(cv_img, (100, 100))
+            cv_thumb = cv2.resize(cv_img, (110, 110)) # Slightly bigger
             pil_img = Image.fromarray(cv2.cvtColor(cv_thumb, cv2.COLOR_BGR2RGB))
             tk_img = ImageTk.PhotoImage(pil_img)
             sel_win.image_refs.append(tk_img)
             
             lbl = tk.Label(c_frame, image=tk_img, bg="black", cursor="hand2")
-            lbl.pack()
+            lbl.pack(padx=2, pady=2)
             
             # Score
             score_txt = f"Calidad: {int(cand['score'])}"
             tk.Label(c_frame, text=score_txt, bg="#2c3e50", fg="#bdc3c7", font=("Arial", 7)).pack()
             
             # Bind Click
-            lbl.bind("<Button-1>", lambda e, cur_cand=cand: self._select_candidate_and_save(cur_cand, cluster, sel_win))
+            lbl.bind("<Button-1>", lambda e, cur_idx=i, cur_cand=cand: toggle_selection(cur_idx, cur_cand))
+            
+            sel_win.ui_refs[i] = (c_frame, lbl)
 
-    def _select_candidate_and_save(self, candidate, cluster, window):
-        """Confirms selection and opens Add Person modal."""
-        window.destroy()
-        # Create a temp 'best_image' structure just for the saver, or just pass the candidate
-        # The save function expects a structure resembling what we had or just use the candidate frame directly.
-        # Reuse save logic.
+        # Footer Buttons
+        btn_frame = tk.Frame(sel_win, bg="#2c3e50")
+        btn_frame.pack(fill="x", pady=10, padx=20)
         
-        # Create a dummy cluster object with the SELECTED image as the 'best_image'
-        # so we can reuse `save_scanned_person` logic without changing it too much
-        # OR just extract the logic.
+        btn_confirm = tk.Button(btn_frame, text="Confirmar Selección (0)", 
+                                command=lambda: self._confirm_multiple_selection(sel_win.selected_candidates, cluster['id'], sel_win),
+                                bg="#27ae60", fg="white", font=("Arial", 11, "bold"), width=30)
+        btn_confirm.pack(side="right")
+        
+        tk.Button(btn_frame, text="Cancelar", command=sel_win.destroy, bg="#c0392b", fg="white").pack(side="left")
+
+
+    def _confirm_multiple_selection(self, candidates, cluster_id, window):
+        """Saves selected candidates temp files and opens AddPersonModal with list."""
+        if not candidates:
+            messagebox.showwarning("Aviso", "Por favor seleccione al menos una imagen.")
+            return
+            
+        window.destroy()
         
         try:
             scan_dir = os.path.join(os.getcwd(), "scans")
@@ -740,16 +925,37 @@ class FaceSearchApp(tk.Tk):
                 os.makedirs(scan_dir)
                 
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            filename = f"scan_{cluster['id']}_{timestamp}_selected.jpg"
-            filepath = os.path.join(scan_dir, filename)
+            saved_paths = []
             
-            cv2.imwrite(filepath, candidate["frame"])
+            # Counter for context images (limit 3)
+            context_saved_count = 0
             
-            # Open Modal
-            AddPersonModal(self, image_path=filepath)
+            for i, cand in enumerate(candidates):
+                # 1. Save Face Crop (Always)
+                filename_crop = f"scan_{cluster_id}_{timestamp}_{i}_crop.jpg"
+                filepath_crop = os.path.join(scan_dir, filename_crop)
+                cv2.imwrite(filepath_crop, cand["frame"])
+                saved_paths.append(filepath_crop)
+                
+                # 2. Save Full Context (Limit first 3)
+                if context_saved_count < 3 and "full_frame_buf" in cand and cand["full_frame_buf"] is not None:
+                    try:
+                        # Decode from buffer
+                        full_img = cv2.imdecode(np.frombuffer(cand["full_frame_buf"], np.uint8), cv2.IMREAD_COLOR)
+                        if full_img is not None:
+                            filename_full = f"scan_{cluster_id}_{timestamp}_{i}_FULL.jpg"
+                            filepath_full = os.path.join(scan_dir, filename_full)
+                            cv2.imwrite(filepath_full, full_img)
+                            saved_paths.append(filepath_full)
+                            context_saved_count += 1
+                    except Exception as e:
+                        print(f"Error saving full context: {e}")
+            
+            # Open Modal with LIST
+            AddPersonModal(self, image_paths=saved_paths)
             
         except Exception as e:
-            messagebox.showerror("Error", f"No se pudo guardar la selección: {e}")
+            messagebox.showerror("Error", f"Fallo al procesar selección: {e}")
 
     def save_scanned_person(self, cluster):
         # This is strictly the 'auto' save or fallback. 
@@ -2889,18 +3095,18 @@ class FaceSearchApp(tk.Tk):
         # Ayuda Menu
         help_menu = tk.Menu(menubar, tearoff=0)
         menubar.add_cascade(label="Ayuda", menu=help_menu)
-        help_menu.add_command(label="Ver Documentación (Walkthrough)", command=self.open_walkthrough)
+        help_menu.add_command(label="Ver Manual de Usuario", command=self.open_walkthrough)
         help_menu.add_separator()
         help_menu.add_command(label="Acerca de...", command=self.show_about)
 
     def open_walkthrough(self):
         try:
-            # Try to open the walkthrough markdown file
-            path = r"C:\Users\jap_a\.gemini\antigravity\brain\6481e67c-93d3-4f32-b7f2-6ab833aceaa2\walkthrough.md"
+            # Open USER MANUAL in the current directory
+            path = os.path.abspath("USER_MANUAL.md")
             if os.path.exists(path):
                 os.startfile(path)
             else:
-                messagebox.showinfo("Ayuda", "El archivo de documentación no se encuentra en la ruta esperada.")
+                messagebox.showinfo("Ayuda", f"El manual de usuario no se encuentra en:\n{path}")
         except Exception as e:
             messagebox.showerror("Error", f"No se pudo abrir la ayuda: {e}")
 
@@ -2976,28 +3182,38 @@ class ConfigurationModal(tk.Toplevel):
         self.destroy()
 
 class AddPersonModal(tk.Toplevel):
-    def __init__(self, parent, image_path=None):
+    def __init__(self, parent, image_path=None, image_paths=None):
         super().__init__(parent)
         self.title("Añadir Persona")
-        self.geometry("500x600")
+        self.geometry("600x650")
         self.configure(bg="#2c3e50")
         self.parent = parent
         
-        self.img_path = image_path
-        self.face_encoding = None
-        self.face_landmarks = None
-        self.detected_age = 0
+        # Handle single vs multiple paths
+        self.image_paths = []
+        if image_paths:
+            self.image_paths = image_paths
+        elif image_path:
+            self.image_paths = [image_path]
+            
+        self.processed_data = [] # List of dicts: {'path':, 'encoding':, 'landmarks':, 'blob':, 'age':}
+        self.detected_age_sum = 0
+        self.detected_count = 0
         
         self.create_widgets()
         
-        if self.img_path:
-            # Auto-load if path provided
-            self.after(500, lambda: self.process_image(self.img_path))
+        if self.image_paths:
+            # Auto-load batch
+            self.after(500, lambda: threading.Thread(target=self.process_batch, args=(self.image_paths,)).start())
 
     def create_widgets(self):
+        # Header
+        tk.Label(self, text=f"Añadir Persona ({len(self.image_paths)} imágenes seleccionadas)", 
+                 bg="#2c3e50", fg="white", font=("Arial", 12, "bold")).pack(pady=10)
+
         # Form
         form_frame = tk.Frame(self, bg="#2c3e50")
-        form_frame.pack(fill="x", padx=20, pady=20)
+        form_frame.pack(fill="x", padx=20, pady=5)
 
         tk.Label(form_frame, text="Nombre:", bg="#2c3e50", fg="white").grid(row=0, column=0, sticky="w", pady=5)
         self.ent_name = tk.Entry(form_frame, width=30)
@@ -3013,17 +3229,23 @@ class AddPersonModal(tk.Toplevel):
         self.lbl_age_hint = tk.Label(form_frame, text="(Auto)", bg="#2c3e50", fg="#f1c40f", font=("Arial", 8))
         self.lbl_age_hint.grid(row=2, column=2, padx=5)
 
-        # Image Upload
-        tk.Button(self, text="Cargar Foto de Entrenamiento", command=self.load_image, bg="#3498db", fg="white").pack(pady=10)
+        # Image Upload (Manual Add)
+        tk.Button(self, text="Cargar Foto Extra", command=self.load_image, bg="#3498db", fg="white").pack(pady=5)
         
-        # Split View Container
+        # Progress
+        self.lbl_status = tk.Label(self, text="Esperando...", bg="#2c3e50", fg="#bdc3c7")
+        self.lbl_status.pack()
+        self.progress = ttk.Progressbar(self, orient="horizontal", length=400, mode="determinate")
+        self.progress.pack(pady=5)
+        
+        # Split View Container for ONE Preview (Latest)
         self.preview_container = tk.Frame(self, bg="#2c3e50")
         self.preview_container.pack(fill="both", expand=True, padx=10)
         
         # Left: Original
         self.frame_orig = tk.Frame(self.preview_container, bg="#2c3e50")
         self.frame_orig.pack(side="left", expand=True, fill="both", padx=5)
-        tk.Label(self.frame_orig, text="Original", bg="#2c3e50", fg="#bdc3c7").pack()
+        tk.Label(self.frame_orig, text="Última Procesada", bg="#2c3e50", fg="#bdc3c7").pack()
         self.lbl_original = tk.Label(self.frame_orig, text="Sin Imagen", bg="#34495e", fg="white", width=20, height=10)
         self.lbl_original.pack(fill="both", expand=True)
 
@@ -3034,101 +3256,136 @@ class AddPersonModal(tk.Toplevel):
         self.lbl_landmarks = tk.Label(self.frame_land, text="Esperando...", bg="#34495e", fg="white", width=20, height=10)
         
         # Save
-        tk.Button(self, text="GUARDAR PERSONA", command=self.save_person, bg="#27ae60", fg="white", font=("Arial", 12, "bold")).pack(pady=20)
+        self.btn_save = tk.Button(self, text="GUARDAR PERSONA", command=self.save_person, bg="#27ae60", fg="white", font=("Arial", 12, "bold"), state="disabled")
+        self.btn_save.pack(pady=15)
 
     def load_image(self):
         filename = filedialog.askopenfilename(filetypes=[("Imágenes", "*.jpg *.jpeg *.png")])
         if not filename: return
+        self.image_paths.append(filename)
+        # Process just this one? Actually easiest to just append and run process on it.
+        # But our batch logic handles list. Let's just run single process
+        threading.Thread(target=self.process_batch, args=([filename],)).start()
 
-        self.img_path = filename
+    def process_batch(self, paths):
+        total = len(paths)
+        err_count = 0
         
-        # Process in thread
-        threading.Thread(target=self.process_image, args=(filename,)).start()
-
-    def process_image(self, filename):
-        try:
-            # Load Full Image
-            img_pil_full = Image.open(filename)
+        for i, filename in enumerate(paths):
+            self.after(0, lambda idx=i: self.update_progress(idx, total, f"Procesando {idx+1}/{total}: {os.path.basename(filename)}..."))
             
-            # 1. Display Original (Thumbnail) - Schedule on Main Thread
-            img_preview = img_pil_full.copy()
-            img_preview.thumbnail((200, 200))
-            # Pass PIL Image, NOT PhotoImage
-            self.after(0, lambda: self._update_original_preview(img_preview))
-
-            # 2. Face Recognition (Encoding)
-            rgb_img = face_recognition.load_image_file(filename)
-            
-            locs = face_recognition.face_locations(rgb_img)
-            if not locs:
-                self.after(0, lambda: messagebox.showerror("Error", "No se detectó ningún rostro."))
-                return
-            
-            self.face_encoding = face_recognition.face_encodings(rgb_img, locs)[0]
-            self.face_landmarks = face_recognition.face_landmarks(rgb_img, locs)[0]
-            
-            # 3. Draw Landmarks on a Copy for Visualization
-            img_vis = Image.fromarray(rgb_img)
-            draw = ImageDraw.Draw(img_vis)
-            
-            for feature, points in self.face_landmarks.items():
-                draw.line(points, fill="cyan", width=3)
-                for point in points:
-                    draw.ellipse((point[0]-2, point[1]-2, point[0]+2, point[1]+2), fill="yellow")
-
-            # 4. Crop the Face (with landmarks)
-            top, right, bottom, left = locs[0]
-            pad = 30
-            w, h = img_vis.size
-            top = max(0, top - pad)
-            bottom = min(h, bottom + pad)
-            left = max(0, left - pad)
-            right = min(w, right + pad)
-            
-            face_crop = img_vis.crop((left, top, right, bottom))
-            face_crop.thumbnail((200, 200))
-            
-            # Pass PIL Image, NOT PhotoImage
-            self.after(0, lambda: self._update_landmark_preview(face_crop))
-            
-            # 5. DeepFace (Age)
-            if DEEPFACE_AVAILABLE:
-                try:
-                    objs = DeepFace.analyze(img_path=filename, actions=['age'], enforce_detection=False)
-                    if isinstance(objs, list):
-                        result = objs[0]
-                    else:
-                        result = objs
+            try:
+                # Load Image
+                rgb_img = face_recognition.load_image_file(filename)
+                
+                locs = face_recognition.face_locations(rgb_img)
+                if not locs:
+                    print(f"Skipping {filename}: No face found.")
+                    err_count += 1
+                    continue
+                
+                # Take largest face
+                # sort by area
+                locs.sort(key=lambda x: (x[2]-x[0])*(x[1]-x[3]), reverse=True)
+                top, right, bottom, left = locs[0]
+                
+                encoding = face_recognition.face_encodings(rgb_img, [locs[0]])[0]
+                landmarks = face_recognition.face_landmarks(rgb_img, [locs[0]])[0]
+                
+                # Image Blob (Read raw bytes)
+                with open(filename, "rb") as f:
+                    img_blob = f.read()
                     
-                    self.detected_age = result['age']
-                    self.after(0, lambda: self._update_age_ui(self.detected_age))
-                except Exception as e:
-                    print(f"DeepFace error: {e}")
+                # Age Detection (Optional/DeepFace)
+                age = 0
+                if DEEPFACE_AVAILABLE:
+                    try:
+                        objs = DeepFace.analyze(img_path=filename, actions=['age'], enforce_detection=False)
+                        res = objs[0] if isinstance(objs, list) else objs
+                        age = res['age']
+                    except: pass
+                
+                data = {
+                    'path': filename,
+                    'encoding': encoding,
+                    'landmarks': landmarks,
+                    'blob': img_blob,
+                    'age': age,
+                    'box': (top, right, bottom, left),
+                    'rgb': rgb_img # Keep for visualization
+                }
+                self.processed_data.append(data)
+                
+                # Update Running Age Average
+                if age > 0:
+                    self.detected_age_sum += age
+                    self.detected_count += 1
+                    avg = int(self.detected_age_sum / self.detected_count)
+                    self.after(0, lambda a=avg: self._update_age_ui(a))
+                
+                # Update Preview
+                self.after(0, lambda d=data: self._update_preview_ui(d))
+                
+            except Exception as e:
+                print(f"Error processing {filename}: {e}")
+                err_count += 1
+        
+        self.after(0, lambda: self.finish_processing(total, err_count))
 
-        except Exception as e:
-            self.after(0, lambda: messagebox.showerror("Error", f"Error procesando imagen: {e}"))
-
-    def _update_original_preview(self, pil_img):
+    def update_progress(self, current, total, msg):
         if not self.winfo_exists(): return
-        # Create PhotoImage HERE (Main Thread)
-        self.tk_orig = ImageTk.PhotoImage(pil_img)
+        pct = (current / total) * 100
+        self.progress['value'] = pct
+        self.lbl_status.config(text=msg)
+
+    def finish_processing(self, total, errors):
+        if not self.winfo_exists(): return
+        self.progress['value'] = 100
+        valid = len(self.processed_data)
+        self.lbl_status.config(text=f"Procesado completado. Válidos: {valid}, Errores: {errors}")
+        if valid > 0:
+            self.btn_save.config(state="normal")
+        else:
+            messagebox.showerror("Error", "No se pudieron procesar imágenes válidas.")
+
+    def _update_preview_ui(self, data):
+        if not self.winfo_exists(): return
+        
+        # Original (Thumbnail)
+        rgb_img = data['rgb']
+        img_pil = Image.fromarray(rgb_img)
+        img_pil.thumbnail((200, 200))
+        self.tk_orig = ImageTk.PhotoImage(img_pil)
         self.lbl_original.config(image=self.tk_orig, text="")
-
-    def _update_landmark_preview(self, pil_img):
-        if not self.winfo_exists(): return
-        # Create PhotoImage HERE (Main Thread)
-        self.tk_landmarks = ImageTk.PhotoImage(pil_img)
-        self.lbl_landmarks.config(image=self.tk_landmarks, text="")
+        
+        # Landmarks
+        img_vis = Image.fromarray(rgb_img)
+        draw = ImageDraw.Draw(img_vis)
+        
+        for feature, points in data['landmarks'].items():
+            draw.line(points, fill="cyan", width=3)
+        
+        # Crop to face
+        top, right, bottom, left = data['box']
+        pad = 30
+        w, h = img_vis.size
+        top = max(0, top - pad); bottom = min(h, bottom + pad)
+        left = max(0, left - pad); right = min(w, right + pad)
+        
+        face_crop = img_vis.crop((left, top, right, bottom))
+        face_crop.thumbnail((200, 200))
+        self.tk_land = ImageTk.PhotoImage(face_crop)
+        self.lbl_landmarks.config(image=self.tk_land, text="")
 
     def _update_age_ui(self, age):
         if not self.winfo_exists(): return
         self.var_age.set(age)
-        self.lbl_age_hint.config(text=f"(Detectado: {age})")
+        self.lbl_age_hint.config(text=f"(Promedio: {age})")
 
     def save_person(self):
         name = self.ent_name.get()
-        if not name or not self.img_path or self.face_encoding is None:
-            messagebox.showwarning("Faltan Datos", "Asegúrese de ingresar nombre y cargar una foto válida con rostro.")
+        if not name or not self.processed_data:
+            messagebox.showwarning("Faltan Datos", "Ingrese nombre y asegúrese de tener imágenes procesadas.")
             return
 
         conn = None
@@ -3136,25 +3393,24 @@ class AddPersonModal(tk.Toplevel):
             conn = sqlite3.connect(DB_PATH)
             cursor = conn.cursor()
             
-            # Insert Person
+            # Insert Person (ONCE)
             fecha = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             cursor.execute("INSERT INTO personas (nombre, fecha_alta, genero, edad) VALUES (?, ?, ?, ?)",
                            (name, fecha, self.var_gender.get(), self.var_age.get()))
             person_id = cursor.lastrowid
             
-            # Insert Image Data
-            with open(self.img_path, "rb") as f:
-                img_blob = f.read()
-            
-            # Encoding to bytes
-            encoding_blob = self.face_encoding.tobytes()
-            landmarks_json = json.dumps(self.face_landmarks)
-
-            cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?)",
-                           (person_id, img_blob, encoding_blob, landmarks_json))
+            # Insert All Images
+            count = 0
+            for data in self.processed_data:
+                encoding_blob = data['encoding'].tobytes()
+                landmarks_json = json.dumps(data['landmarks'])
+                
+                cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?)",
+                               (person_id, data['blob'], encoding_blob, landmarks_json))
+                count += 1
             
             conn.commit()
-            messagebox.showinfo("Éxito", "Persona guardada correctamente.")
+            messagebox.showinfo("Éxito", f"Persona '{name}' guardada con {count} imágenes de referencia.")
             self.parent.refresh_person_list()
             self.destroy()
 
