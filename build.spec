@@ -10,11 +10,15 @@ block_cipher = None
 # Collect dependencies for face_recognition and deepface if needed
 datas = []
 binaries = []
-hiddenimports = ['sqlite3', 'winsound', 'uuid', 'json', 'numpy', 'PIL', 'cv2', 'face_recognition', 'torch', 'torchvision', 'ultralytics']
+hiddenimports = ['sqlite3', 'winsound', 'uuid', 'json', 'numpy', 'PIL', 'cv2', 'face_recognition', 'torch', 'torchvision', 'ultralytics', 'deepface', 'tensorflow', 'tf_keras']
 
-# Collect all from ultralytics to ensure config and assets are present
+# Collect all from ultralytics
 tmp_ret = collect_all('ultralytics')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+
+# Collect all from deepface
+tmp_ret_df = collect_all('deepface')
+datas += tmp_ret_df[0]; binaries += tmp_ret_df[1]; hiddenimports += tmp_ret_df[2]
 
 # Add sound file
 datas.append(('Sounds/sweetener.wav', '.'))

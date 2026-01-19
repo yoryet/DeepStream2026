@@ -1,0 +1,12 @@
+---
+description: Project Global Rules
+---
+# Rules for AI Assistant
+
+1. **Language**: You must use **SPANISH** for all interactions.
+   - Responses to the user: **Spanish**.
+   - Code Comments: **Spanish**.
+   - Documentation & Artifacts: **Spanish**.
+   - Commit Messages: **Spanish**.
+
+2. **Context**: This project is "PySearchFacePro".
