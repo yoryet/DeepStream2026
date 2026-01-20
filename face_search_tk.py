@@ -304,6 +304,8 @@ class FaceSearchApp(tk.Tk):
         self.selected_video_paths = [] # Store list of selected video files
         self.is_scanning = False # Flag to control scanning process
         self.show_preview_var = tk.BooleanVar(value=True) # Checkbox variable
+        self.selected_cluster_ids = set() # Store selected cluster IDs for merging
+        self.clusters_data = [] # Store current clusters data
 
         self.create_menu()
         self.create_widgets()
@@ -427,6 +429,18 @@ class FaceSearchApp(tk.Tk):
         # --- Bottom: Results Gallery ---
         results_frame = tk.LabelFrame(main_tab, text="Personas Detectadas (Galería)", bg="#2c3e50", fg="white")
         results_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+        # Gallery Actions Toolbar
+        gallery_toolbar = tk.Frame(results_frame, bg="#2c3e50")
+        gallery_toolbar.pack(fill="x", padx=5, pady=5)
+        
+        self.btn_merge_clusters = tk.Button(gallery_toolbar, text="🔗 Fusionar Grupos Seleccionados", 
+                                            command=self.merge_selected_clusters,
+                                            bg="#e67e22", fg="white", font=("Arial", 9, "bold"), state="disabled")
+        self.btn_merge_clusters.pack(side="right", padx=5)
+
+        tk.Label(gallery_toolbar, text="Selecciona múltiples personas para unificarlas si son la misma.", 
+                 bg="#2c3e50", fg="#95a5a6", font=("Arial", 8, "italic")).pack(side="left", padx=5)
         
         # Canvas + Scrollbar for Gallery
         self.anl_canvas = tk.Canvas(results_frame, bg="#34495e", highlightthickness=0)
@@ -459,6 +473,11 @@ class FaceSearchApp(tk.Tk):
         self.btn_stop_scan.config(state="normal")
         self.anl_progress['value'] = 0
         
+        # Reset Data
+        self.clusters_data = []
+        self.selected_cluster_ids = set()
+        self.btn_merge_clusters.config(state="disabled")
+
         # Clear Gallery
         for widget in self.anl_gallery_content.winfo_children():
             widget.destroy()
@@ -769,13 +788,16 @@ class FaceSearchApp(tk.Tk):
             # Sort by count (most frequent people first)
             valid_clusters.sort(key=lambda x: x["count"], reverse=True)
             
-            self.after(0, lambda: self._display_analysis_results(valid_clusters))
+            self.clusters_data = valid_clusters
+            self.after(0, lambda: self._display_analysis_results())
 
         except Exception as e:
             self.after(0, lambda: messagebox.showerror("Error", f"Fallo en escaneo: {e}"))
             self.after(0, lambda: self.btn_start_scan.config(state="normal", text="▶ INICIAR ESCANEO"))
 
-    def _display_analysis_results(self, clusters):
+    def _display_analysis_results(self, clusters_override=None):
+        clusters = clusters_override if clusters_override is not None else self.clusters_data
+
         # Clear
         for widget in self.anl_gallery_content.winfo_children():
             widget.destroy()
@@ -788,13 +810,19 @@ class FaceSearchApp(tk.Tk):
         cols = 4
         
         self.anl_images_ref = [] # Keep refs
+        self.cluster_ui_refs = {} # Map cluster_id -> (frame, label, info_label)
         
         for i, cluster in enumerate(clusters):
             row = i // cols
             col = i % cols
             
+            # Selection State
+            is_selected = cluster["id"] in self.selected_cluster_ids
+            bg_color = "#27ae60" if is_selected else "#2c3e50"
+            bd_width = 4 if is_selected else 2
+            
             # Frame for this Person
-            p_frame = tk.Frame(self.anl_gallery_content, bg="#2c3e50", bd=2, relief="groove")
+            p_frame = tk.Frame(self.anl_gallery_content, bg=bg_color, bd=bd_width, relief="groove")
             p_frame.grid(row=row, column=col, padx=10, pady=10)
             
             # Display Image
@@ -805,25 +833,38 @@ class FaceSearchApp(tk.Tk):
             tk_thumb = ImageTk.PhotoImage(orig_thumb)
             self.anl_images_ref.append(tk_thumb)
             
-            lbl_img = tk.Label(p_frame, image=tk_thumb, bg="black")
+            lbl_img = tk.Label(p_frame, image=tk_thumb, bg="black", cursor="hand2")
             lbl_img.pack(padx=5, pady=5)
             
-            # Info
-            tk.Label(p_frame, text=f"Detecciones: {cluster['count']}", bg="#2c3e50", fg="#bdc3c7", font=("Arial", 8)).pack()
-            
-            # Duration/Timestamp info (e.g. First seen)
-            first_seen = str(timedelta(seconds=int(cluster['timestamps'][0])))
-            tk.Label(p_frame, text=f"Inicio: {first_seen}", bg="#2c3e50", fg="#95a5a6", font=("Arial", 8)).pack()
-            
-            # Save Button (Default Action: Save Best)
-            # Actually, user requested manual selection.
-            # Let's change the Button to "Ver / Guardar" which opens selection.
-            tk.Button(p_frame, text="Ver Imagenes / Guardar",
-                      command=lambda c=cluster: self.open_candidate_selection(c),
-                      bg="#2980b9", fg="white", font=("Arial", 8, "bold")).pack(pady=5, fill="x", padx=5)
+            # Calculate total duration or timespan
+            timestamps = cluster['timestamps']
+            duration_str = ""
+            if timestamps:
+                start = timestamps[0]
+                end = timestamps[-1]
+                duration_str = f"Duración: {int(end - start)}s"
 
-            # Bind double click on image too
-            lbl_img.bind("<Double-Button-1>", lambda e, c=cluster: self.open_candidate_selection(c))
+            # Info
+            info_text = f"Detecciones: {cluster['count']}\n{duration_str}"
+            lbl_info = tk.Label(p_frame, text=info_text, bg=bg_color, fg="#bdc3c7", font=("Arial", 8))
+            lbl_info.pack()
+            
+            first_seen = str(timedelta(seconds=int(timestamps[0]))) if timestamps else "0:00"
+            tk.Label(p_frame, text=f"Inicio: {first_seen}", bg=bg_color, fg="#95a5a6", font=("Arial", 8)).pack()
+            
+            # Actions
+            btn_view = tk.Button(p_frame, text="Ver Imagenes / Guardar",
+                      command=lambda c=cluster: self.open_candidate_selection(c),
+                      bg="#2980b9", fg="white", font=("Arial", 8, "bold"))
+            btn_view.pack(pady=5, fill="x", padx=5)
+
+            # Bind Select Events
+            p_frame.bind("<Button-1>", lambda e, cid=cluster["id"]: self.toggle_cluster_selection(cid))
+            lbl_img.bind("<Button-1>", lambda e, cid=cluster["id"]: self.toggle_cluster_selection(cid))
+            lbl_info.bind("<Button-1>", lambda e, cid=cluster["id"]: self.toggle_cluster_selection(cid))
+            
+            # Store refs for partial updates
+            self.cluster_ui_refs[cluster["id"]] = (p_frame, lbl_info)
 
     def open_candidate_selection(self, cluster):
         """Opens a window to view all candidate images for a cluster and select multiple."""
@@ -956,6 +997,92 @@ class FaceSearchApp(tk.Tk):
             
         except Exception as e:
             messagebox.showerror("Error", f"Fallo al procesar selección: {e}")
+
+    def toggle_cluster_selection(self, cluster_id):
+        if cluster_id in self.selected_cluster_ids:
+            self.selected_cluster_ids.remove(cluster_id)
+            # Update UI to Deselected
+            bg_color = "#2c3e50"
+            bd_width = 2
+        else:
+            self.selected_cluster_ids.add(cluster_id)
+            # Update UI to Selected
+            bg_color = "#27ae60"
+            bd_width = 4
+            
+        # Update specific widget if visible
+        if cluster_id in self.cluster_ui_refs:
+            frame, lbl_info = self.cluster_ui_refs[cluster_id]
+            try:
+                frame.config(bg=bg_color, bd=bd_width)
+                lbl_info.config(bg=bg_color)
+            except Exception:
+                pass 
+
+        # Enable/Disable Merge Button
+        if len(self.selected_cluster_ids) >= 2:
+            self.btn_merge_clusters.config(state="normal")
+        else:
+            self.btn_merge_clusters.config(state="disabled")
+
+    def merge_selected_clusters(self):
+        if len(self.selected_cluster_ids) < 2:
+            return
+
+        # 1. Identify selected objects
+        to_merge = [c for c in self.clusters_data if c["id"] in self.selected_cluster_ids]
+        if len(to_merge) < 2: return
+        
+        # 2. Create Unified Cluster
+        new_id = str(uuid.uuid4())
+        
+        all_candidates = []
+        all_timestamps = []
+        total_count = 0
+        
+        for c in to_merge:
+            all_candidates.extend(c["candidates"])
+            all_timestamps.extend(c["timestamps"])
+            total_count += c["count"]
+            
+        # Re-sort candidates by score
+        all_candidates.sort(key=lambda x: x["score"], reverse=True)
+        # Limit total candidates to keep memory sane
+        if len(all_candidates) > 50:
+            all_candidates = all_candidates[:50]
+            
+        # Use the best_image from the cluster that had the overall highest score image
+        best_cluster = max(to_merge, key=lambda c: c["best_image"]["score"])
+        final_best_image = best_cluster["best_image"]
+        
+        # Concatenate timestamps
+        all_timestamps.sort()
+        
+        new_cluster = {
+            "id": new_id,
+            "best_image": final_best_image,
+            "candidates": all_candidates,
+            "count": total_count,
+            "timestamps": all_timestamps
+        }
+        
+        # 3. Update Data List
+        # Remove old ones
+        self.clusters_data = [c for c in self.clusters_data if c["id"] not in self.selected_cluster_ids]
+        # Add new one
+        self.clusters_data.append(new_cluster)
+        
+        # Sort again
+        self.clusters_data.sort(key=lambda x: x["count"], reverse=True)
+        
+        # 4. Reset Selection
+        self.selected_cluster_ids.clear()
+        self.btn_merge_clusters.config(state="disabled")
+        
+        # 5. Refresh Display
+        self._display_analysis_results()
+        
+        messagebox.showinfo("Éxito", f"Se han unificado {len(to_merge)} grupos en un nuevo perfil.")
 
     def save_scanned_person(self, cluster):
         # This is strictly the 'auto' save or fallback. 
