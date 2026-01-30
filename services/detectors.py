@@ -32,11 +32,29 @@ class YoloDetector(BaseDetector):
     def __init__(self, model_path="yolov8n-face.pt", conf_thres=0.5):
         try:
             from ultralytics import YOLO
-            self.model = YOLO(model_path)
+            import os
+            
+            # Check for TensorRT engine
+            base, ext = os.path.splitext(model_path)
+            engine_path = base + ".engine"
+            
+            final_path = model_path
             self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
-            print(f"[YoloDetector] Loading model on {self.device}...")
-            # Force device usage
-            # self.model.to(self.device) 
+
+            # Prioritize Engine if available and CUDA is present
+            if self.device == 'cuda' and os.path.exists(engine_path):
+                print(f"[YoloDetector] ¡Motor TensorRT detectado! ({engine_path})")
+                print("[YoloDetector] Usando aceleración máxima (TensorRT).")
+                final_path = engine_path
+                # TensorRT engines are specific to the device they were built on
+            
+            print(f"[YoloDetector] Cargando modelo: {final_path}...")
+            self.model = YOLO(final_path)
+            
+            if final_path.endswith('.pt'):
+                 # Solo forzar device si es PyTorch model, engine ya es implicito
+                 pass 
+
         except Exception as e:
             print(f"[YoloDetector] Error initialization: {e}")
             raise e
