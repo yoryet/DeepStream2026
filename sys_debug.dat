@@ -1,0 +1,19 @@
+{"timestamp": "2026-01-23T13:06:16.190735", "event": "created", "is_directory": false, "path": "J:\\PySearchFacePro\\Nuevo documento de texto.txt"}
+{"timestamp": "2026-01-23T13:06:25.373898", "event": "moved", "is_directory": false, "path": "J:\\PySearchFacePro\\Nuevo documento de texto.txt", "dest_path": "J:\\PySearchFacePro\\test.txt"}
+{"timestamp": "2026-01-23T13:07:27.928176", "event": "created", "is_directory": true, "path": "J:\\PySearchFacePro\\Nueva carpeta"}
+{"timestamp": "2026-01-23T13:07:53.943744", "event": "deleted", "is_directory": false, "path": "J:\\PySearchFacePro\\test.txt"}
+{"timestamp": "2026-01-23T13:07:53.995712", "event": "created", "is_directory": false, "path": "J:\\PySearchFacePro\\Nueva carpeta\\test.txt"}
+{"timestamp": "2026-01-23T13:07:54.001709", "event": "modified", "is_directory": true, "path": "J:\\PySearchFacePro\\Nueva carpeta"}
+{"timestamp": "2026-01-23T13:09:49.148748", "event": "modified", "is_directory": false, "path": "J:\\PySearchFacePro\\face_search_tk.py"}
+{"timestamp": "2026-01-23T13:12:12.593922", "event": "created", "is_directory": true, "path": "J:\\PySearchFacePro\\services\\__pycache__"}
+{"timestamp": "2026-01-23T13:12:12.595921", "event": "created", "is_directory": false, "path": "J:\\PySearchFacePro\\services\\__pycache__\\__init__.cpython-312.pyc.2396201556928"}
+{"timestamp": "2026-01-23T13:12:12.595921", "event": "modified", "is_directory": false, "path": "J:\\PySearchFacePro\\services\\__pycache__\\__init__.cpython-312.pyc.2396201556928"}
+{"timestamp": "2026-01-23T13:12:12.596920", "event": "modified", "is_directory": true, "path": "J:\\PySearchFacePro\\services\\__pycache__"}
+{"timestamp": "2026-01-23T13:12:12.596920", "event": "moved", "is_directory": false, "path": "J:\\PySearchFacePro\\services\\__pycache__\\__init__.cpython-312.pyc.2396201556928", "dest_path": "J:\\PySearchFacePro\\services\\__pycache__\\__init__.cpython-312.pyc"}
+{"timestamp": "2026-01-23T13:12:12.596920", "event": "modified", "is_directory": true, "path": "J:\\PySearchFacePro\\services\\__pycache__"}
+{"timestamp": "2026-01-23T13:12:12.596920", "event": "modified", "is_directory": true, "path": "J:\\PySearchFacePro\\services"}
+{"timestamp": "2026-01-23T13:12:12.601001", "event": "created", "is_directory": false, "path": "J:\\PySearchFacePro\\services\\__pycache__\\scanner.cpython-312.pyc.2396201558048"}
+{"timestamp": "2026-01-23T13:12:12.601998", "event": "modified", "is_directory": false, "path": "J:\\PySearchFacePro\\services\\__pycache__\\scanner.cpython-312.pyc.2396201558048"}
+{"timestamp": "2026-01-23T13:12:12.602515", "event": "modified", "is_directory": true, "path": "J:\\PySearchFacePro\\services\\__pycache__"}
+{"timestamp": "2026-01-23T13:12:12.602515", "event": "moved", "is_directory": false, "path": "J:\\PySearchFacePro\\services\\__pycache__\\scanner.cpython-312.pyc.2396201558048", "dest_path": "J:\\PySearchFacePro\\services\\__pycache__\\scanner.cpython-312.pyc"}
+{"timestamp": "2026-01-23T13:12:12.603509", "event": "modified", "is_directory": true, "path": "J:\\PySearchFacePro\\services\\__pycache__"}

@@ -1,0 +1,70 @@
+
+import cv2
+import numpy as np
+import torch
+from abc import ABC, abstractmethod
+
+class BaseDetector(ABC):
+    @abstractmethod
+    def detect_faces(self, image_rgb):
+        """
+        Detect faces in an image.
+        Args:
+            image_rgb: Numpy array (RGB) HxWxC
+        Returns:
+            list of tuples: [(top, right, bottom, left), score, ...]
+            Note: Score is optional (default 1.0)
+        """
+        pass
+
+class FaceRecognitionDetector(BaseDetector):
+    def __init__(self):
+        import face_recognition
+        self.fr = face_recognition
+
+    def detect_faces(self, image_rgb):
+        # returns list of (top, right, bottom, left)
+        locs = self.fr.face_locations(image_rgb)
+        # Add dummy score 1.0
+        return [(loc, 1.0) for loc in locs]
+
+class YoloDetector(BaseDetector):
+    def __init__(self, model_path="yolov8n-face.pt", conf_thres=0.5):
+        try:
+            from ultralytics import YOLO
+            self.model = YOLO(model_path)
+            self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            print(f"[YoloDetector] Loading model on {self.device}...")
+            # Force device usage
+            # self.model.to(self.device) 
+        except Exception as e:
+            print(f"[YoloDetector] Error initialization: {e}")
+            raise e
+
+    def detect_faces(self, image_rgb):
+        """
+        Runs inference.
+        YOLOv8 returns boxes in [x1, y1, x2, y2] format usually.
+        face_recognition expects [top, right, bottom, left] -> [y1, x2, y2, x1]
+        """
+        results = self.model(image_rgb, verbose=False, device=self.device)
+        
+        detections = []
+        
+        for result in results:
+            boxes = result.boxes
+            for box in boxes:
+                # box.xyxy is [x1, y1, x2, y2]
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                conf = float(box.conf[0].cpu().numpy())
+                
+                # Validation of box
+                h, w = image_rgb.shape[:2]
+                x1 = max(0, x1); y1 = max(0, y1)
+                x2 = min(w, x2); y2 = min(h, y2)
+                
+                # Convert to (top, right, bottom, left) -> (y1, x2, y2, x1)
+                face_loc = (int(y1), int(x2), int(y2), int(x1))
+                detections.append((face_loc, conf))
+                
+        return detections
