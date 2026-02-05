@@ -36,7 +36,10 @@ class AnalysisTab:
         self.anl_video_path_var = tk.StringVar()
         self.anl_grouping_threshold = tk.DoubleVar(value=0.6)
         self.anl_min_quality = tk.IntVar(value=100)
+        self.anl_min_quality = tk.IntVar(value=100)
         self.show_preview_var = tk.BooleanVar(value=True)
+        self.anl_fast_mode = tk.BooleanVar(value=True) # Default to Fast Mode
+        self.min_face_size_var = tk.StringVar(value="Todos (>5%)") # Variable para el Combobox
         
         self.setup_ui()
 
@@ -71,16 +74,26 @@ class AnalysisTab:
                  bg="#2c3e50", fg="white", highlightthickness=0).grid(row=1, column=1, sticky="ew", padx=5)
         
         tk.Label(controls_frame, text="Calidad Mínima:", bg="#2c3e50", fg="white").grid(row=1, column=2, padx=5, pady=5, sticky="e")
-        tk.Scale(controls_frame, from_=0, to=500, orient="horizontal", variable=self.anl_min_quality, 
-                 bg="#2c3e50", fg="white", highlightthickness=0, label="Desenfoque").grid(row=1, column=3, sticky="ew", padx=5)
+        tk.Scale(controls_frame, from_=0, to=250, orient="horizontal", variable=self.anl_min_quality, 
+                 bg="#2c3e50", fg="white", highlightthickness=0, label="Nitidez (Score)").grid(row=1, column=3, sticky="ew", padx=5)
 
+        # Filtro de Tamaño de Rostro
+        tk.Label(controls_frame, text="Tamaño Mín. Rostro:", bg="#2c3e50", fg="white").grid(row=2, column=0, padx=5, pady=5, sticky="e")
+        self.combo_size = ttk.Combobox(controls_frame, textvariable=self.min_face_size_var, state="readonly", width=15)
+        self.combo_size['values'] = ("Todos (>0%)", "Pequeño (>10%)", "Mediano (>25%)", "Grande (>50%)")
+        self.combo_size.grid(row=2, column=1, padx=5, pady=5, sticky="w")
+        
         # Actions Frame
         actions_subframe = tk.Frame(controls_frame, bg="#2c3e50")
-        actions_subframe.grid(row=2, column=0, columnspan=4, pady=10)
+        actions_subframe.grid(row=3, column=0, columnspan=4, pady=10)
 
         self.cb_preview = tk.Checkbutton(actions_subframe, text="Mostrar Vista Previa", variable=self.show_preview_var, 
                                          bg="#2c3e50", fg="white", selectcolor="#2c3e50", activebackground="#2c3e50", activeforeground="white")
         self.cb_preview.pack(side="top", pady=(0, 5))
+
+        self.cb_fast = tk.Checkbutton(actions_subframe, text="Modo Velocidad (Saltar Frames)", variable=self.anl_fast_mode, 
+                                         bg="#2c3e50", fg="white", selectcolor="#2c3e50", activebackground="#2c3e50", activeforeground="white")
+        self.cb_fast.pack(side="top", pady=(0, 5))
 
         self.btn_start_scan = tk.Button(actions_subframe, text="▶ INICIAR ESCANEO", command=self.start_video_scan, 
                                         bg="#27ae60", fg="white", font=("Arial", 11, "bold"), width=20)
@@ -92,10 +105,10 @@ class AnalysisTab:
         
         # Progress Bar
         self.anl_progress = ttk.Progressbar(controls_frame, orient="horizontal", length=100, mode="determinate")
-        self.anl_progress.grid(row=3, column=0, columnspan=4, sticky="ew", padx=10, pady=5)
+        self.anl_progress.grid(row=4, column=0, columnspan=4, sticky="ew", padx=10, pady=5)
         
         self.lbl_anl_status = tk.Label(controls_frame, text="Listo para escanear.", bg="#2c3e50", fg="#bdc3c7")
-        self.lbl_anl_status.grid(row=4, column=0, columnspan=4)
+        self.lbl_anl_status.grid(row=5, column=0, columnspan=4)
         
         # --- Bottom: Results Gallery ---
         results_frame = tk.LabelFrame(main_tab, text="Personas Detectadas (Galería)", bg="#2c3e50", fg="white")
@@ -159,7 +172,9 @@ class AnalysisTab:
         config = {
              'grouping_threshold': self.anl_grouping_threshold.get(),
              'min_quality': self.anl_min_quality.get(),
-             'show_preview': self.show_preview_var.get()
+             'show_preview': self.show_preview_var.get(),
+             'frame_skip': 15 if self.anl_fast_mode.get() else 5,
+             'min_face_size_str': self.min_face_size_var.get()
         }
         
         callbacks = {

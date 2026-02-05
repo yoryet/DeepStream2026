@@ -41,13 +41,22 @@ class YoloDetector(BaseDetector):
             final_path = model_path
             self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
-            # Prioritize Engine if available and CUDA is present
+            # Prioritize Engine > ONNX > PT
             if self.device == 'cuda' and os.path.exists(engine_path):
                 print(f"[YoloDetector] ¡Motor TensorRT detectado! ({engine_path})")
                 print("[YoloDetector] Usando aceleración máxima (TensorRT).")
                 final_path = engine_path
-                # TensorRT engines are specific to the device they were built on
-            
+            elif os.path.exists(base + ".onnx"):
+                 # Robust check for ONNX Runtime
+                 try:
+                     import onnxruntime
+                     print(f"[YoloDetector] Modelo ONNX detectado! ({base + '.onnx'})")
+                     print("[YoloDetector] Usando aceleración ONNX Runtime.")
+                     final_path = base + ".onnx"
+                 except ImportError:
+                     print("[YoloDetector] ONNX encontrado pero 'onnxruntime' falta. Usando PyTorch (.pt) como fallback.")
+                     final_path = model_path # Fallback to .pt
+
             print(f"[YoloDetector] Cargando modelo: {final_path}...")
             self.model = YOLO(final_path)
             

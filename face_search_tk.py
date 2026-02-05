@@ -211,6 +211,44 @@ class FaceSearchApp(tk.Tk):
         # self.setup_analysis_tab() # Removed, now using module
         self.analysis_tab = AnalysisTab(self.notebook, self)
         self.setup_db_tab()
+        
+        # --- Status Bar (Bottom) ---
+        self.status_bar = tk.Label(self, text="Iniciando...", bd=1, relief=tk.SUNKEN, anchor=tk.W, bg="#34495e", fg="white", font=("Arial", 9))
+        self.status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        
+        self.after(1000, self.check_acceleration_status)
+
+    def check_acceleration_status(self):
+        import torch
+        import os
+        
+        gpu_ok = torch.cuda.is_available()
+        device_name = torch.cuda.get_device_name(0) if gpu_ok else "CPU"
+        
+        # Check model priority logic (same as detectors.py)
+        model_status = "Estándar (HOG/CNN)"
+        accel_type = "Ninguna"
+        bg_color = "#c0392b" # Red
+        
+        if os.path.exists("yolov8n-face.engine") and gpu_ok:
+             model_status = "YOLOv8-Face (TensorRT)"
+             accel_type = "GPU Extrema"
+             bg_color = "#27ae60" # Green
+        elif os.path.exists("yolov8n-face.onnx"):
+             model_status = "YOLOv8-Face (ONNX)"
+             accel_type = "GPU/CPU Optimizado"
+             bg_color = "#2980b9" # Blue
+        elif os.path.exists("yolov8n-face.pt") and gpu_ok:
+             model_status = "YOLOv8-Face (PyTorch via GPU)"
+             accel_type = "GPU Estándar"
+             bg_color = "#f39c12" # Orange
+        elif gpu_ok:
+             model_status = "Dlib (CUDA)"
+             accel_type = "GPU Básica"
+             bg_color = "#8e44ad" # Purple
+             
+        text = f" INFORMACIÓN DEL SISTEMA:  Motor: {model_status}  |  Aceleración: {accel_type}  |  Hardware: {device_name} "
+        self.status_bar.config(text=text, bg=bg_color)
 
 
 

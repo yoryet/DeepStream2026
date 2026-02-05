@@ -36,6 +36,7 @@ from sdk.structures import (
     NET_OUT_STARTFIND_FACERECONGNITION,
     NET_TIME
 )
+from services.detectors import YoloDetector
 
 class SearchTab:
     def __init__(self, notebook, app_context):
@@ -77,8 +78,17 @@ class SearchTab:
         
         # Reference Data
         self.ref_encoding = None
+        self.ref_encoding = None
         self.selected_video_paths = []
         
+        # Initialize Detector (Accelerated)
+        try:
+            self.detector = YoloDetector() 
+            self.app.log("SearchTab: YoloDetector inicializado.")
+        except:
+             self.detector = None
+             self.app.log("SearchTab: Falló inicialización YoloDetector. Usando fallback.")
+
         self.setup_ui()
         self.toggle_mode() # Init state
 
@@ -169,7 +179,9 @@ class SearchTab:
         self.vid_btn_frame.grid(row=2, column=2, padx=5, sticky="w")
         tk.Button(self.vid_btn_frame, text="Examinar...", command=self.browse_video).pack(side="left", padx=2)
         tk.Button(self.vid_btn_frame, text="Seleccionar Zona", command=self.select_roi, bg="#e67e22", fg="white").pack(side="left", padx=2)
-        tk.Button(self.vid_btn_frame, text="Monitor Zoom", command=self.select_zoom_roi, bg="#8e44ad", fg="white").pack(side="left", padx=2)
+        # Zoom Monitor button kept as manual backup, but improved logic in select_roi makes it redundant if used there.
+        # Keeping it for manual toggle.
+        tk.Button(self.vid_btn_frame, text="Monitor Zoom", command=self.open_zoom_monitor, bg="#8e44ad", fg="white").pack(side="left", padx=2)
 
         self.lbl_roi_status = tk.Label(s_grid, text="Zona: Toda la pantalla", bg="#2c3e50", fg="#95a5a6", font=("Arial", 8))
         self.lbl_roi_status.grid(row=3, column=1, sticky="w", padx=5)
@@ -386,11 +398,12 @@ class SearchTab:
     def select_roi(self):
         self._generic_roi_selector("Búsqueda", lambda r: self._set_roi(r))
 
-    def select_zoom_roi(self):
-        self._generic_roi_selector("Zoom Monitor", lambda r: self._set_zoom_roi(r))
+    # Old select_zoom_roi removed/redirected as it was confusing.
+    # Logic now integrated into generic selector via checkbox or manual button.
 
     def _set_roi(self, r):
         self.roi = r
+        self.zoom_roi = r # Sync zoom with search ROI
         self.lbl_roi_status.config(text=f"Zona: {r[2]}x{r[3]}", fg="green")
 
     def _set_zoom_roi(self, r):
@@ -443,11 +456,28 @@ class SearchTab:
                 rh = int(abs(y1-y0) / scale)
                 if rw>10 and rh>10:
                     callback((rx, ry, rw, rh))
+                    
+                    # Logic to open Zoom Monitor if checked
+                    if self.chk_open_monitor_var.get():
+                         self.open_zoom_monitor()
+                         
                     win.destroy()
         
         c.bind("<Button-1>", on_down)
         c.bind("<B1-Motion>", on_drag)
         c.bind("<ButtonRelease-1>", on_up)
+
+        # --- ROI Selection Controls ---
+        ctrl_frame = tk.Frame(win, bg="#2c3e50")
+        ctrl_frame.pack(fill="x", side="bottom")
+
+        # Checkbox to Open Zoom Monitor automatically
+        self.chk_open_monitor_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(ctrl_frame, text="Abrir Monitor de Zoom al confirmar", variable=self.chk_open_monitor_var,
+                       bg="#2c3e50", fg="white", selectcolor="#2c3e50").pack(side="left", padx=10, pady=5)
+
+        tk.Label(ctrl_frame, text="Arrastra para seleccionar zona.", bg="#2c3e50", fg="#bdc3c7").pack(side="right", padx=10)
+        # ------------------------------
 
     def open_zoom_monitor(self):
         if self.zoom_window is None or not self.zoom_window.winfo_exists():
@@ -458,20 +488,28 @@ class SearchTab:
             self.lbl_zoom_view.pack(fill="both", expand=True)
 
     def update_zoom(self, frame):
-        if self.zoom_roi and self.lbl_zoom_view and self.zoom_window and self.zoom_window.winfo_exists():
-            x, y, w, h = self.zoom_roi
-            # Bounds
-            H, W = frame.shape[:2]
-            x=max(0,x); y=max(0,y); w=min(W-x,w); h=min(H-y,h)
-            if w>0 and h>0:
-                crop = frame[y:y+h, x:x+w]
-                disp = cv2.resize(crop, (400, int(400*(h/w))))
-                # Apply visual enh? 
-                # (Skipping visual enh for brevity unless requested)
-                im = Image.fromarray(cv2.cvtColor(disp, cv2.COLOR_BGR2RGB))
-                imt = ImageTk.PhotoImage(im)
-                self.lbl_zoom_view.config(image=imt)
-                self.lbl_zoom_view.image = imt
+        # Run on main thread to access GUI properties safely
+        def _do_update():
+            if self.zoom_roi and self.lbl_zoom_view and self.zoom_window and self.zoom_window.winfo_exists():
+                # Get current window dimensions
+                win_w = self.zoom_window.winfo_width()
+                win_h = self.zoom_window.winfo_height()
+                if win_w < 10 or win_h < 10: return
+
+                x, y, w, h = self.zoom_roi
+                H, W = frame.shape[:2]
+                x=max(0,x); y=max(0,y); w=min(W-x,w); h=min(H-y,h)
+                if w>0 and h>0:
+                    crop = frame[y:y+h, x:x+w]
+                    # Resize to fit the window exactly
+                    disp = cv2.resize(crop, (win_w, win_h))
+                    
+                    im = Image.fromarray(cv2.cvtColor(disp, cv2.COLOR_BGR2RGB))
+                    imt = ImageTk.PhotoImage(im)
+                    self.lbl_zoom_view.config(image=imt)
+                    self.lbl_zoom_view.image = imt
+        
+        self.tab.after(0, _do_update)
 
     # --- Search Logic ---
     def start_search(self):
@@ -597,15 +635,41 @@ class SearchTab:
                     if rw > 0 and rh > 0:
                         proc_frame = frame[ry:ry+rh, rx:rx+rw]
                         off_x, off_y = rx, ry
+                        
+                        # DRAW ROI (After extraction, just for visualization)
+                        # Color: Azul Francia (Royal Blue) -> BGR: (225, 105, 65)
+                        cv2.rectangle(frame, (rx, ry), (rx+rw, ry+rh), (225, 105, 65), 3)
                 
                 # DeepFace or FaceRec
                 # Simplified FaceRec flow
-                if face_recognition:
-                    # Use full resolution for better detection (slower but accurate)
-                    small = proc_frame # No resize
-                    # small = cv2.resize(proc_frame, (0,0), fx=1.0, fy=1.0) 
-                    rgb_s = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-                    flocs = face_recognition.face_locations(rgb_s)
+                # DeepFace or FaceRec or YOLO
+                detect_source = "dlib"
+                
+                # PREPARE IMAGE (Common for all detectors)
+                rgb_s = None
+                if proc_frame is not None:
+                    rgb_s = cv2.cvtColor(proc_frame, cv2.COLOR_BGR2RGB)
+
+                # PRE-DETECTION STEP
+                flocs = []
+                
+                # 1. Try Accelerated Detector First
+                if self.detector and rgb_s is not None:
+                    try:
+                        # detect_faces returns [(box), score]
+                        raw_dets = self.detector.detect_faces(rgb_s)
+                        flocs = [d[0] for d in raw_dets]
+                        detect_source = "yolo"
+                    except Exception as e:
+                        # print(f"Yolo Error: {e}") # Log only once or critical errors to avoid flood
+                        flocs = []
+
+                # 2. Fallback to dlib if Yolo failed or returned nothing
+                if not flocs and self.detector is None and face_recognition and rgb_s is not None:
+                     flocs = face_recognition.face_locations(rgb_s)
+                     detect_source = "dlib"
+
+                if flocs and face_recognition and rgb_s is not None:
                     fencs = face_recognition.face_encodings(rgb_s, flocs)
                     
                     found = False

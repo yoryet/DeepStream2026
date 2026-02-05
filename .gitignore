@@ -25,3 +25,11 @@ build/
 FaceSearchPro/
 
 scans/
+
+# AI Models (Generated)
+*.engine
+*.trt
+
+# Temp Scripts
+monitor_install.py
+monitor_export.py

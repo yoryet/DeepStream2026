@@ -27,6 +27,15 @@ Actualmente `face_recognition.face_locations()` usa HOG (CPU) o CNN (Lento si no
     *   Descargar modelo YOLOv8n-face (nano, muy rápido).
     *   Convertir `.pt` -> `.onnx` -> `.engine` (Formato TensorRT).
     *   *Script de ayuda:* Crear `export_tensorrt.py`.
+- [x] **Paso 3: Exportación**: Completada (formato ONNX generado exitosamente).
+- [x] **Paso 4: Integración en Código**: `detectors.py` y `search.py` actualizados para usar ONNX Runtime.
+- [x] **Paso 5: Instalación de Dependencias**: `onnxruntime-gpu` instalado correctamente.
+
+**Estado Final:**
+El sistema está **totalmente operativo** con aceleración por hardware mediante **ONNX Runtime**.
+- Detección: Ultra-rápida (YOLOv8-Face ONNX).
+- Reconocimiento: Acelerado (Dlib CUDA / DeepFace).
+- UI: Barra de estado informativa implementada.
 
 2.  **Crear clase `TensorRTDetector`**:
     *   Crear un nuevo servicio en `services/detectors.py`.

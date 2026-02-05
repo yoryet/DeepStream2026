@@ -69,10 +69,19 @@ class VideoScanner:
             min_quality = config.get('min_quality', 100)
             show_preview = config.get('show_preview', True)
             
+            # --- FACE SIZE FILTER (NEW) ---
+            min_size_str = config.get('min_face_size_str', "Todos")
+            min_size_ratio = 0.0
+            if "Pequeño" in min_size_str: min_size_ratio = 0.10
+            elif "Mediano" in min_size_str: min_size_ratio = 0.25
+            elif "Grande" in min_size_str: min_size_ratio = 0.50
+            # ------------------------------
+            
             clusters = []
             frame_count = 0
             processed_count = 0
-            mod_frame = 5
+            # mod_frame is now derived from config['frame_skip']
+
             
             last_single_face_enc = None
             last_single_face_cluster_idx = None
@@ -93,8 +102,10 @@ class VideoScanner:
                     except Exception as e:
                         print(f"Preview Error: {e}")
 
+
                 # Rate Limiting
-                current_mod_frame = 2 if last_single_face_enc is not None else mod_frame
+                frame_skip = config.get('frame_skip', 5)
+                current_mod_frame = 2 if last_single_face_enc is not None else frame_skip
                 if frame_count % current_mod_frame != 0: continue
 
                 # Processing
@@ -106,6 +117,20 @@ class VideoScanner:
                 raw_detections = detector.detect_faces(rgb_small)
                 # Filter by confidence if needed, for now just unpack locations
                 face_locations = [d[0] for d in raw_detections]
+                
+                # --- OPTIMIZATION: PRE-FILTER BY SIZE ---
+                # Move size filtering HERE to avoid expensive encoding of small faces
+                if min_size_ratio > 0.0:
+                    filtered_locs = []
+                    h_small, w_small = rgb_small.shape[:2]
+                    for loc in face_locations:
+                        top, right, bottom, left = loc
+                        face_h = bottom - top
+                        # Logic is same: ratio check
+                        if h_small > 0 and (face_h / h_small) >= min_size_ratio:
+                            filtered_locs.append(loc)
+                    face_locations = filtered_locs
+                # ----------------------------------------
 
                 current_detections_debug = []
                 
@@ -141,6 +166,11 @@ class VideoScanner:
                     
                     if blur_score < min_quality: continue
                     
+
+                    
+                    # Size filter removed from here as it is now upstream
+                    # -------------------------
+
                     quality_score = blur_score * np.log(res_score + 1)
                     
                     # Clustering Logic
