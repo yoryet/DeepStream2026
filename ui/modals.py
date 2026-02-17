@@ -153,11 +153,19 @@ class AddPersonModal(tk.Toplevel):
                         age = res['age']
                     except: pass
                 
+                # Crop Face Blob
+                pil_full = Image.fromarray(rgb_img)
+                face_pil = pil_full.crop((left, top, right, bottom))
+                buf_io = io.BytesIO()
+                face_pil.save(buf_io, format="JPEG", quality=95)
+                crop_blob = buf_io.getvalue()
+
                 data = {
                     'path': filename,
                     'encoding': encoding,
                     'landmarks': landmarks,
-                    'blob': img_blob,
+                    'blob': img_blob, # Full original image
+                    'crop_blob': crop_blob, # Extracted face
                     'age': age,
                     'box': (top, right, bottom, left),
                     'rgb': rgb_img 
@@ -253,8 +261,8 @@ class AddPersonModal(tk.Toplevel):
                 encoding_blob = data['encoding'].tobytes()
                 landmarks_json = json.dumps(data['landmarks'])
                 
-                cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?)",
-                               (person_id, data['blob'], encoding_blob, landmarks_json))
+                cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, imagen_rostro, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?, ?)",
+                               (person_id, data['blob'], data.get('crop_blob', None), encoding_blob, landmarks_json))
                 count += 1
             
             conn.commit()
@@ -453,16 +461,19 @@ class EditPersonModal(tk.Toplevel):
                 if p[2]: self.var_age.set(p[2])
             
             # Load images
-            cursor.execute("SELECT id, imagen_original FROM imagenes_persona WHERE persona_id=?", (self.person_id,))
+            cursor.execute("SELECT id, imagen_original, imagen_rostro FROM imagenes_persona WHERE persona_id=?", (self.person_id,))
             rows = cursor.fetchall()
             
-            self.db_images_cache = {} # id -> blob
+            self.db_images_cache = {} # id -> blob (Full Original)
             self.tk_thumbs = [] # Keep refs
             
-            for rid, blob in rows:
+            for rid, blob, face_blob in rows:
                 self.db_images_cache[rid] = blob
                 
-                img = Image.open(io.BytesIO(blob))
+                # Use Face Crop for Thumbnail if available, else Full Frame
+                thumb_source = face_blob if face_blob else blob
+                
+                img = Image.open(io.BytesIO(thumb_source))
                 img.thumbnail((80, 80))
                 tk_thumb = ImageTk.PhotoImage(img)
                 self.tk_thumbs.append(tk_thumb)
@@ -487,10 +498,19 @@ class EditPersonModal(tk.Toplevel):
             encoding = encs[0]
             landmarks = face_recognition.face_landmarks(rgb)[0]
             
+            # Crop Face
+            top, right, bottom, left = face_recognition.face_locations(rgb)[0]
+            pil_full = Image.fromarray(rgb)
+            face_pil = pil_full.crop((left, top, right, bottom))
+            buf_io = io.BytesIO()
+            face_pil.save(buf_io, format="JPEG", quality=95)
+            crop_blob = buf_io.getvalue()
+
             self.new_images.append({
                 "path": path,
                 "encoding": encoding,
-                "landmarks": landmarks
+                "landmarks": landmarks,
+                "crop_blob": crop_blob
             })
             
             # Add to tree
@@ -569,8 +589,8 @@ class EditPersonModal(tk.Toplevel):
                     enc_blob = item["encoding"].tobytes()
                     land_json = json.dumps(item["landmarks"])
                     
-                    cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?)",
-                                   (self.person_id, blob, enc_blob, land_json))
+                    cursor.execute("INSERT INTO imagenes_persona (persona_id, imagen_original, imagen_rostro, codificacion, rasgos_faciales) VALUES (?, ?, ?, ?, ?)",
+                                   (self.person_id, blob, item["crop_blob"], enc_blob, land_json))
             
             conn.commit()
             conn.close()

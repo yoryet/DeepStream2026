@@ -1,37 +1,68 @@
-# Guía de Compilación - FaceSearchPro Portable
+# Guía de Compilación con Auto Py To Exe
 
-## Ubicación del Ejecutable
-El ejecutable final se encuentra en:
-`j:\PySearchFacePro\dist\FaceSearchPro\FaceSearchPro.exe`
+Sigue estos pasos para compilar la aplicación **PySearchFacePro** en un ejecutable portable.
 
-Esta carpeta es **totalmente portable**. Puede copiarse a cualquier PC con Windows (se recomienda NVIDIA GPU para optimizar PyTorch/TensorFlow, pero funciona en CPU).
+## 1. Abrir Auto Py To Exe
+Abre una terminal y ejecuta:
+```bash
+auto-py-to-exe
+```
+(Si no abre, instala primero: `pip install auto-py-to-exe`)
 
-## Estrategia de Compilación Exitosa: "Híbrida Ajustada"
-Para superar los conflictos entre PyInstaller y las librerías científicas pesadas, se utilizó el siguiente proceso:
+## 2. Configuración Principal
+Una vez abierta la ventana:
 
-1.  **Configuración de PyInstaller (`onedir_build.spec`)**:
-    - **Inclusión Automática**: Numpy, OpenCV, Pandas, Matplotlib, PIL. (PyInstaller maneja sus DLLs correctamente).
-    - **Exclusión Explícita**: PyTorch, TensorFlow, Scipy, Deepface. (Estas causaban bloqueos o inflaban el análisis indefinidamente).
+1.  **Script Location (Ubicación del Script)**: 
+    *   Selecciona el archivo: `j:/PySearchFacePro/main.py`
+2.  **Onefile (Un Archivo) vs One Directory (Un Directorio)**:
+    *   Selecciona **One Directory** (Carpeta).
+    *   *¿Por qué?*: "OneFile" es muy lento al iniciar porque tiene que descomprimir librerías pesadas como PyTorch y ONNX cada vez que abres la app. "One Directory" es instantáneo y más estable.
+3.  **Console Window (Ventana de Consola)**:
+    *   Selecciona **Window Based (Hide the console)** (Basado en Ventana).
 
-2.  **Compilación en Dos Pasos**:
-    - **Paso 1**: Ejecutar `pyinstaller onedir_build.spec --noconfirm --clean`. Esto crea el ejecutable base y las librerías estándar.
-    - **Paso 2**: Ejecutar `python copy_libs.py`. Este script copia manualmente las carpetas de `torch`, `tensorflow`, `scipy` y los recursos (`Sounds`, `Bin`, `face_search.db`) a la carpeta `dist`.
+## 3. Additional Files (Archivos Adicionales)
+Esta es la parte más importante. Debes agregar las carpetas y archivos necesarios.
 
-## Receta para Re-compilar
-Si se actualiza el código, siga estos pasos:
+Haz clic en **"Add Folder" (Añadir Carpeta)** para cada uno:
+| Carpeta Origen | Destino (Escribir tal cual) | Importancia |
+| :--- | :--- | :--- |
+| `j:/PySearchFacePro/Bin` | `Bin` | **Crítico** (SDK Cámaras) |
+| `j:/PySearchFacePro/Sounds` | `Sounds` | Sonidos de alerta |
+| `j:/PySearchFacePro/ui` | `ui` | Interfaz Gráfica |
+| `j:/PySearchFacePro/core` | `core` | Base de Datos |
+| `j:/PySearchFacePro/services` | `services` | Lógica de Escaneo |
+| `j:/PySearchFacePro/sdk` | `sdk` | Cliente SDK |
 
-1.  **Limpiar**: Borrar carpetas `build` y `dist` para evitar caché corrupto.
-2.  **Compilar**:
-    ```bash
-    pyinstaller onedir_build.spec --noconfirm --clean
-    ```
-3.  **Completar**:
-    ```bash
-    python copy_libs.py
-    ```
-4.  **Probar**: Ejecutar `dist\FaceSearchPro\FaceSearchPro.exe`.
+Haz clic en **"Add Files" (Añadir Archivos)** para modelos y config:
+| Archivo Origen | Destino | Importancia |
+| :--- | :--- | :--- |
+| `j:/PySearchFacePro/yolov8n-face.onnx` | `.` (Punto = Raíz) | **Crítico** (IA Rápida) |
+| `j:/PySearchFacePro/yolov8n-face.pt` | `.` | Modelo Respaldo |
+| `j:/PySearchFacePro/config.py` | `.` | Configuración |
 
-## Notas Importantes
-- La carpeta `_internal` contiene todas las dependencias. No borrar.
-- `Bin`: Contiene DLLs del SDK de Dahua.
-- `Sounds`: Contiene archivos de audio para alertas.
+## 4. Advanced (Avanzado) -> Hidden Imports
+Algunas librerías no se detectan automáticamente. En la sección **--hidden-import**, añade una por una (dale al más `+`):
+
+*   `face_recognition`
+*   `face_recognition_models`
+*   `onnxruntime`
+*   `ultralytics`
+*   `numpy`
+*   `PIL`
+*   `cv2`
+*   `sqlite3`
+
+## 5. Compilar
+1.  Haz clic en el botón grande azul **CONVERT .PY TO .EXE**.
+2.  Espera unos minutos.
+3.  Al finalizar, haz clic en **OPEN OUTPUT FOLDER**.
+4.  Verás una carpeta llamada `main` (puedes renombrarla a `BuscadorFacial`). Dentro está el ejecutable `main.exe`.
+
+---
+
+## Opción Rápida (Línea de Comandos)
+Si prefieres no configurar todo manualmente, simplemente copia y pega este comando en tu terminal dentro de la carpeta del proyecto:
+
+```powershell
+pyinstaller --noconfirm --onedir --windowed --name "BuscadorFacialPro" --add-data "j:/PySearchFacePro/Bin;Bin" --add-data "j:/PySearchFacePro/Sounds;Sounds" --add-data "j:/PySearchFacePro/ui;ui" --add-data "j:/PySearchFacePro/core;core" --add-data "j:/PySearchFacePro/services;services" --add-data "j:/PySearchFacePro/sdk;sdk" --add-data "j:/PySearchFacePro/yolov8n-face.onnx;." --add-data "j:/PySearchFacePro/yolov8n-face.pt;." --add-data "j:/PySearchFacePro/config.py;." --hidden-import "face_recognition" --hidden-import "face_recognition_models" --hidden-import "onnxruntime" --hidden-import "ultralytics" "j:/PySearchFacePro/main.py"
+```

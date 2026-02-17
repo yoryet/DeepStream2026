@@ -463,15 +463,17 @@ class CandidateSelectionDialog(tk.Toplevel):
         file_paths = []
         try:
             for i, cand in enumerate(selected_candidates):
-                # Use scan frame crop
-                # Ideally we might want the full frame context, but the crop is what we have readily as "best_image" logic usually focuses on face.
-                # cand['frame'] is the face crop.
-                # If we want better recognition, maybe a slightly larger crop?
-                # The scanner already includes margins? Let's assume yes or sufficient.
-                
                 path = os.path.join(temp_dir, f"candidate_{i}.jpg")
-                img_bgr = cand["frame"]
-                cv2.imwrite(path, img_bgr)
+                
+                # Prioritize Full Frame if available (for context in DB)
+                if cand.get("full_frame_buf"):
+                    with open(path, "wb") as f:
+                        f.write(cand["full_frame_buf"])
+                else:
+                    # Fallback to crop
+                    img_bgr = cand["frame"]
+                    cv2.imwrite(path, img_bgr)
+                
                 file_paths.append(path)
                 
             # Open Add Dialog

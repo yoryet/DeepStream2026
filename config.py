@@ -14,7 +14,7 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 # --- RUTAS ---
-MATCH_SOUND_PATH = resource_path("sweetener.wav")
+MATCH_SOUND_PATH = resource_path(os.path.join("Sounds", "sweetener.wav"))
 SDK_PATH = resource_path("Bin")
 DEFAULT_ICON = resource_path("face.ico")
 

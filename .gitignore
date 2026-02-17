@@ -33,3 +33,5 @@ scans/
 # Temp Scripts
 monitor_install.py
 monitor_export.py
+
+output/

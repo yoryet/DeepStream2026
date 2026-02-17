@@ -33,7 +33,15 @@ class YoloDetector(BaseDetector):
         try:
             from ultralytics import YOLO
             import os
-            
+            import sys
+
+            # Resolve path for PyInstaller (Frozen app)
+            if hasattr(sys, '_MEIPASS'):
+                frozen_path = os.path.join(sys._MEIPASS, model_path)
+                if os.path.exists(frozen_path):
+                    model_path = frozen_path
+                    print(f"[YoloDetector] Ejecutando en modo congelado. Ruta resuelta: {model_path}")
+
             # Check for TensorRT engine
             base, ext = os.path.splitext(model_path)
             engine_path = base + ".engine"

@@ -542,6 +542,7 @@ class SearchTab:
         
         if stype == "reference":
             ipath = self.img_path_var.get()
+            ref_name = os.path.splitext(os.path.basename(ipath))[0]
             if os.path.exists(ipath) and face_recognition:
                 im = face_recognition.load_image_file(ipath)
                 encs = face_recognition.face_encodings(im)
@@ -684,7 +685,7 @@ class SearchTab:
                             # Tolerance roughly: scale 80 -> tol 0.42. loose 0.6
                             tol = 0.9 - (self.sim_scale.get()/100.0 * 0.6)
                             if dist < tol: 
-                                match = True; name = "Target"
+                                match = True; name = ref_name
                                 sim_pct = (1.0 - dist) * 100
                         elif stype == "database" and known_encs:
                             dists = face_recognition.face_distance(known_encs, enc)
@@ -713,7 +714,9 @@ class SearchTab:
 
                         if match:
                             found = True
-                            self.save_match(sess_id, sess_dir, frame, frame_cnt/fps, name)
+                            # Format face_box string: "top,right,bottom,left"
+                            fbox_str = f"{t},{r},{b},{l}"
+                            self.save_match(sess_id, sess_dir, frame, frame_cnt/fps, name, fbox_str, sim_pct/100.0)
 
                 # Update UI AFTER drawing
                 disp = cv2.resize(frame, (600, 400))
@@ -731,7 +734,7 @@ class SearchTab:
         self.tab.after(0, lambda: [self.search_btn.config(state="normal"), self.stop_btn.config(state="disabled")])
         self.log("Búsqueda finalizada.")
 
-    def save_match(self, sid, sdir, frame, ts, name):
+    def save_match(self, sid, sdir, frame, ts, name, face_box, sim):
         try:
              fname = f"match_{int(ts*1000)}.jpg"
              path = os.path.join(sdir, fname)
@@ -739,8 +742,9 @@ class SearchTab:
              
              conn = sqlite3.connect(DB_PATH)
              c = conn.cursor()
-             c.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, ruta_imagen_evidencia, nombre_persona_detectada) VALUES (?, ?, ?, ?)",
-                       (sid, str(timedelta(seconds=int(ts))), path, name))
+             # Store face_box and similarity
+             c.execute("INSERT INTO coincidencias (sesion_id, timestamp_video, ruta_imagen_evidencia, nombre_persona_detectada, face_box, similitud) VALUES (?, ?, ?, ?, ?, ?)",
+                       (sid, str(timedelta(seconds=int(ts))), path, name, face_box, sim))
              conn.commit()
              conn.close()
              
